@@ -1,0 +1,51 @@
+{
+	"name": "poketracker-go",
+	"dockerComposeFile": "docker-compose.yml",
+	"service": "app",
+	"workspaceFolder": "/workspaces/poketracker-go",
+	"remoteUser": "vscode",
+
+	// * github-cli feature pulls in `gh` inside the container so the normal
+	// * dotfiles workflow (gh issue create, gh pr create) keeps working here.
+	// ? Not adding docker-outside-of-docker yet. Reason: the prod `docker compose up`
+	// ? self-host smoke test can run from the Fedora host terminal instead; keeping
+	// ? the container lean and avoiding the host-socket-mount surface area for now.
+	"features": {
+		"ghcr.io/devcontainers/features/github-cli:1": {}
+	},
+
+	"forwardPorts": [8080, 5432],
+	"portsAttributes": {
+		"8080": { "label": "Go API" },
+		"5432": { "label": "Postgres (dev)" }
+	},
+
+	// * post-create runs once on container creation, not on every attach.
+	// * Tool installs belong here so rebuilds are cheap (module cache persists too).
+	"postCreateCommand": "bash .devcontainer/post-create.sh",
+
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"golang.go",
+				"ms-azuretools.vscode-containers",
+				"redhat.vscode-yaml",
+				"mikestead.dotenv",
+				"davidanson.vscode-markdownlint",
+				"foxundermoon.shell-format"
+			],
+			"settings": {
+				"editor.formatOnSave": true,
+				"[go]": {
+					"editor.defaultFormatter": "golang.go"
+				},
+				"go.useLanguageServer": true,
+				"go.toolsManagement.autoUpdate": true,
+				"go.testOnSave": false,
+				"gopls": {
+					"ui.semanticTokens": true
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,35 @@
+# Go binaries / build output
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+
+# Go test / coverage output
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Env files
+# ! Never commit these. Real secrets land in .env; dev-only defaults go in
+# ! .devcontainer/docker-compose.yml where they are clearly not secret.
+.env
+.env.local
+.env.*.local
+
+# air (hot reload scratch dir)
+/tmp/
+
+# IDE / editor scratch
+.vscode/
+.idea/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+
+# * Intentionally NOT ignored: internal/db/generated/ (sqlc output is the
+# * build input and must be committed per project CLAUDE.md).
