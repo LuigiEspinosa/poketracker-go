@@ -13,8 +13,6 @@ coverage.txt
 coverage.html
 
 # Env files
-# ! Never commit these. Real secrets land in .env; dev-only defaults go in
-# ! .devcontainer/docker-compose.yml where they are clearly not secret.
 .env
 .env.local
 .env.*.local
