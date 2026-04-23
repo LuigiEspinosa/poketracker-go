@@ -31,3 +31,7 @@ Thumbs.db
 
 # * Intentionally NOT ignored: internal/db/generated/ (sqlc output is the
 # * build input and must be committed per project CLAUDE.md).
+
+# Sed cache (PokeAPI + PokeMiners JSON). Never comitted;
+# cleared by hand when a GO update lands new Pokemon
+.cache/
