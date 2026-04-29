@@ -32,6 +32,10 @@ type PokeAPIPokemon struct {
 		FrontDefault string `json:"front_default"`
 		FrontShiny	 string `json:"front_shiny"`
 	} `json:"sprites"`
+	Species struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	} `json:"species"`
 }
 
 type pokeAPIIndex struct {
@@ -151,4 +155,8 @@ func (f *pokeAPIFetcher) get(ctx context.Context, url string, out any) error {
 		return fmt.Errorf("pokeapi %s: status %d: %s", url, resp.StatusCode, body)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (p PokeAPIPokemon) NameLower() string {
+	return strings.ToLower(p.Name)
 }

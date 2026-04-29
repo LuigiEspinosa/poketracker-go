@@ -29,14 +29,19 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	fetcher := newPokeAPIFetcher(cfg.PokeAPIBaseURL, cfg.RateInterval, cfg.WorkerPoolSize, cache)
 
-	details, err := fetcher.FetchAll(ctx, cfg.IndexLimit)
-	if err != nil {
-		return fmt.Errorf("fetch: %w", err)
+	var details []PokeAPIPokemon
+	if cfg.IndexLimit > 0 {
+		details, err = fetcher.FetchAll(ctx, cfg.IndexLimit)
+		if err != nil {
+			return fmt.Errorf("fetch: %w", err)
+		}
+		slog.Info("pokeapi fetch complete", "count", len(details), "elapsed", time.Since(start).String())
+	} else {
+		slog.Info("pokeapi fetch skipped", "reason", "limit_is_zero")
 	}
-	slog.Info("pokeapi fetch complete", "count", len(details), "elapsed", time.Since(start).String())
 
 	if cfg.DryRun {
-		slog.Info("dry-run: skipping DB writes", "would_upset_pokemon", len(details))
+		slog.Info("dry-run: skipping DB writes", "would_upsert_pokemon", len(details))
 		return nil
 	}
 
@@ -49,6 +54,12 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer pool.Close()
 
+	if err := runStage(ctx, pool, "upsert_cities", upsertDefaultCities); err != nil {
+		return err
+	}
+	if err := runStage(ctx, pool, "seed_channels", seedChannelsNoop); err != nil {
+		return err
+	}
 	if err := runStage(ctx, pool, "upsert_pokemon", func(ctx context.Context, tx pgx.Tx) error {
 		slog.Info("stage upsert_pokemon", "pending_count", len(details))
 		return nil
@@ -57,6 +68,28 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	slog.Info("seed complete", "elapsed", time.Since(start).String())
+	return nil
+}
+
+func upsertDefaultCities(ctx context.Context, tx pgx.Tx) error {
+	const stmt = `
+		INSERT INTO cities (slug, display)
+		VALUES ('bogota', 'Bogotá, Colombia')
+		ON CONFLICT (slug) DO NOTHING
+	`
+	tag, err := tx.Exec(ctx, stmt)
+	if err != nil {
+		return fmt.Errorf("insert default city: %w", err)
+	}
+	slog.Info("stage upsert_cities", "rows_inserted", tag.RowsAffected())
+	return nil
+}
+
+func seedChannelsNoop(ctx context.Context, tx pgx.Tx) error {
+	slog.Info("stage seed_channels",
+		"action", "no-op",
+		"reason", "channels are user-populated via REST (docs/context/channels.md)",
+	)
 	return nil
 }
 

@@ -1,5 +1,3 @@
-// * Seed binary. 01.3 ships the fetch + cache + tx scaffold. 01.4 fills in the
-// * PokeMiners merge and per-table UPSERTs.
 package main
 
 import (
@@ -18,7 +16,7 @@ func main() {
 	var (
 		dryRun 		= flag.Bool("dry-run", false, "print counts only; skip DB writes")
 		cacheDir 	= flag.String("cache-dir", "./.cache/pokeapi", "on-disk cache for PokeAPI JSON")
-		limit			= flag.Int("limit", 2000, "PokeAPI index page size (cap on Pokemon fetched)")
+		limit			= flag.Int("limit", 2000, "PokeAPI index page size (cap on Pokemon fetched); 0 = skip fetch, run bootstrap stages only")
 	)
 	flag.Parse()
 
