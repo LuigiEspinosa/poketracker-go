@@ -1,22 +1,49 @@
--- ---- Seeded tables ----
+-- ---- Cities (multi-city support) ----
+CREATE TABLE cities (
+  id          SERIAL PRIMARY KEY,
+  slug        TEXT NOT NULL UNIQUE,           -- 'bogota'
+  display     TEXT NOT NULL,                  -- 'Bogotá, Colombia'
+  enabled     BOOLEAN NOT NULL DEFAULT true,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
+-- ---- Channels - DB-driven, per-city ----
+CREATE TYPE channel_type AS ENUM (
+  'iv100','iv0','pvp_great','pvp_ultra','pvp_master','shiny','raids','general'
+);
+
+CREATE TABLE channels (
+  id                 SERIAL PRIMARY KEY,
+  discord_channel_id TEXT NOT NULL UNIQUE,
+  channel_type       channel_type NOT NULL,
+  city_id            INTEGER NOT NULL REFERENCES cities(id) ON DELETE RESTRICT,
+  display            TEXT NOT NULL,           -- '#100iv-bogota'
+  enabled            BOOLEAN NOT NULL DEFAULT true,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- * Partial index keeps the bot's 60s channels poll cheap.
+CREATE INDEX channels_enabled_type ON channels(channel_type) WHERE enabled = true;
+
+-- ---- Pokémon catalog (seeded from PokéAPI + PokeMiners) ----
 CREATE TABLE pokemon (
-  dex_number           INTEGER PRIMARY KEY,
-  name                 TEXT NOT NULL,
-  type_1               TEXT NOT NULL,
-  type_2               TEXT,
-  generation           SMALLINT NOT NULL,
-  sprite_url           TEXT NOT NULL,
-  shiny_sprite_url     TEXT,
-  available_in_go      BOOLEAN NOT NULL DEFAULT false,
-  can_be_shiny         BOOLEAN NOT NULL DEFAULT false,
-  can_be_shadow        BOOLEAN NOT NULL DEFAULT false,
-  can_be_lucky         BOOLEAN NOT NULL DEFAULT false,
-  has_xxs_size         BOOLEAN NOT NULL DEFAULT false,
-  has_xxl_size         BOOLEAN NOT NULL DEFAULT false,
-  pvp_great_relevant   BOOLEAN NOT NULL DEFAULT false,
-  pvp_ultra_relevant   BOOLEAN NOT NULL DEFAULT false,
-  pvp_master_relevant  BOOLEAN NOT NULL DEFAULT false
+  dex_number          INTEGER PRIMARY KEY,
+  name                TEXT NOT NULL,
+  name_lower          TEXT NOT NULL,          -- emoji match key (guide §4.1)
+  type_1              TEXT NOT NULL,
+  type_2              TEXT,
+  generation          SMALLINT NOT NULL,
+  sprite_url          TEXT NOT NULL,
+  shiny_sprite_url    TEXT,
+  available_in_go     BOOLEAN NOT NULL DEFAULT false,
+  can_be_shiny        BOOLEAN NOT NULL DEFAULT false,
+  can_be_shadow       BOOLEAN NOT NULL DEFAULT false,
+  can_be_lucky        BOOLEAN NOT NULL DEFAULT false,
+  has_xxs_size        BOOLEAN NOT NULL DEFAULT false,
+  has_xxl_size        BOOLEAN NOT NULL DEFAULT false,
+  pvp_great_relevant  BOOLEAN NOT NULL DEFAULT false,
+  pvp_ultra_relevant  BOOLEAN NOT NULL DEFAULT false,
+  pvp_master_relevant BOOLEAN NOT NULL DEFAULT false
 );
 
 CREATE TABLE pokemon_forms (
@@ -32,6 +59,7 @@ CREATE TABLE pokemon_forms (
   UNIQUE (dex_number, form_name)
 );
 
+-- ---- Costumes ----
 CREATE TABLE pokemon_costumes (
   id               SERIAL PRIMARY KEY,
   dex_number       INTEGER NOT NULL REFERENCES pokemon(dex_number) ON DELETE RESTRICT,
@@ -45,7 +73,6 @@ CREATE TABLE pokemon_costumes (
 );
 
 -- ---- User-data tables ----
-
 CREATE TABLE collection (
   id                  SERIAL PRIMARY KEY,
   dex_number          INTEGER NOT NULL REFERENCES pokemon(dex_number) ON DELETE RESTRICT,
@@ -73,7 +100,7 @@ CREATE TABLE collection (
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- ! SCHEMA-01: treat NULL form_id as the base-form sentinel so UNIQUE works.
+-- ! SCHEMA-01: NULL form_id is the base-form sentinel; index treats it as 0 so UNIQUE works.
 CREATE UNIQUE INDEX collection_uniq
   ON collection (dex_number, COALESCE(form_id, 0));
 
@@ -86,7 +113,7 @@ CREATE TABLE collection_costumes (
 );
 
 -- ! SCHEMA-06: block caught_shiny=true when the costume has no shiny variant.
--- * Trigger, not CHECK, because CHECK cannot reference another table.
+-- ! Backend handlers must catch this RAISE and return 4xx, not 500.
 CREATE OR REPLACE FUNCTION enforce_costume_shiny_capability()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -106,12 +133,15 @@ CREATE TRIGGER collection_costumes_shiny_check
   BEFORE INSERT OR UPDATE ON collection_costumes
   FOR EACH ROW EXECUTE FUNCTION enforce_costume_shiny_capability();
 
+-- ---- Watchlist ----
 CREATE TABLE watchlist (
   id                         SERIAL PRIMARY KEY,
   dex_number                 INTEGER NOT NULL REFERENCES pokemon(dex_number) ON DELETE CASCADE,
   form_id                    INTEGER REFERENCES pokemon_forms(id) ON DELETE CASCADE,
-  label                      TEXT,
-  min_iv_pct                 SMALLINT,
+  city_id                    INTEGER REFERENCES cities(id) ON DELETE CASCADE,  -- * NULL = city-agnostic
+  label                      TEXT NOT NULL,
+  channel_types              channel_type[] NOT NULL DEFAULT '{general}',
+  min_iv_pct                 NUMERIC(5,2),
   exact_atk                  SMALLINT,
   exact_def                  SMALLINT,
   exact_sta                  SMALLINT,
@@ -130,7 +160,7 @@ CREATE TABLE watchlist (
   pushover_priority          SMALLINT NOT NULL DEFAULT 0,
   enabled                    BOOLEAN NOT NULL DEFAULT true,
   created_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK (min_iv_pct          IS NULL OR (min_iv_pct BETWEEN 0 AND 100)),
+  CHECK (min_iv_pct          IS NULL OR (min_iv_pct >= 0 AND min_iv_pct <= 100)),
   CHECK (max_pvp_great_rank  IS NULL OR max_pvp_great_rank  >= 1),
   CHECK (max_pvp_ultra_rank  IS NULL OR max_pvp_ultra_rank  >= 1),
   CHECK (max_pvp_master_rank IS NULL OR max_pvp_master_rank >= 1)
@@ -140,36 +170,34 @@ CREATE TABLE watchlist (
 CREATE INDEX watchlist_enabled_dex
   ON watchlist(dex_number) WHERE enabled = true;
 
+-- ---- Spawn log ----
 CREATE TABLE spawn_log (
   id                   BIGSERIAL PRIMARY KEY,
-  encounter_id         TEXT NOT NULL UNIQUE,
   dex_number           INTEGER NOT NULL,
-  form_id              INTEGER,
-  latitude             DOUBLE PRECISION NOT NULL,
-  longitude            DOUBLE PRECISION NOT NULL,
+  pokemon_name         TEXT NOT NULL,
+  city_id              INTEGER REFERENCES cities(id) ON DELETE SET NULL,
+  iv_pct               NUMERIC(5,2),
   iv_atk               SMALLINT,
   iv_def               SMALLINT,
   iv_sta               SMALLINT,
-  iv_pct               NUMERIC(5,2),
   cp                   INTEGER,
   level                SMALLINT,
-  size                 SMALLINT,
-  pvp_great_rank       SMALLINT,
-  pvp_ultra_rank       SMALLINT,
-  pvp_master_rank      SMALLINT,
   is_shiny             BOOLEAN NOT NULL DEFAULT false,
   is_shadow            BOOLEAN NOT NULL DEFAULT false,
   weather_boosted      BOOLEAN NOT NULL DEFAULT false,
+  size_label           TEXT,
+  pvp_great_rank       SMALLINT,
+  pvp_ultra_rank       SMALLINT,
+  pvp_master_rank      SMALLINT,
   despawn_time         TIMESTAMPTZ,
+  discord_channel      TEXT,
+  discord_message_url  TEXT,
   matched_watchlist_id INTEGER REFERENCES watchlist(id) ON DELETE SET NULL,
   notified             BOOLEAN NOT NULL DEFAULT false,
   received_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX spawn_log_recent
-  ON spawn_log(received_at DESC);
-CREATE INDEX idx_collection_missing_shiny
-  ON collection(dex_number) WHERE caught_shiny = false;
-CREATE INDEX idx_collection_missing_hundo
-  ON collection(dex_number) WHERE caught_hundo = false;
-  
+CREATE INDEX spawn_log_recent       ON spawn_log(received_at DESC);
+CREATE INDEX spawn_log_city_recent  ON spawn_log(city_id, received_at DESC);
+CREATE INDEX idx_collection_missing_shiny ON collection(dex_number) WHERE caught_shiny = false;
+CREATE INDEX idx_collection_missing_hundo ON collection(dex_number) WHERE caught_hundo = false;
