@@ -7,20 +7,29 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const getRecentSpawns = `-- name: GetRecentSpawns :many
 
-SELECT id, encounter_id, dex_number, form_id, latitude, longitude, iv_atk, iv_def, iv_sta, iv_pct, cp, level, size, pvp_great_rank, pvp_ultra_rank, pvp_master_rank, is_shiny, is_shadow, weather_boosted, despawn_time, matched_watchlist_id, notified, received_at
+SELECT id, dex_number, pokemon_name, city_id, iv_pct, iv_atk, iv_def, iv_sta, cp, level, is_shiny, is_shadow, weather_boosted, size_label, pvp_great_rank, pvp_ultra_rank, pvp_master_rank, despawn_time, discord_channel, discord_message_url, matched_watchlist_id, notified, received_at
 FROM spawn_log
+WHERE $1::int IS NULL
+  OR city_id = $1
 ORDER BY received_at DESC
-LIMIT $1
+LIMIT $2
 `
+
+type GetRecentSpawnsParams struct {
+	CityID pgtype.Int4 `json:"city_id"`
+	Lim    int32       `json:"lim"`
+}
 
 // * Stub query for 01.2. Epic 03 (webhook handler) extends this file with
 // * InsertSpawn (dedupe via encounter_id) and matched-rule updates.
-func (q *Queries) GetRecentSpawns(ctx context.Context, limit int32) ([]SpawnLog, error) {
-	rows, err := q.db.Query(ctx, getRecentSpawns, limit)
+func (q *Queries) GetRecentSpawns(ctx context.Context, arg GetRecentSpawnsParams) ([]SpawnLog, error) {
+	rows, err := q.db.Query(ctx, getRecentSpawns, arg.CityID, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
@@ -30,25 +39,25 @@ func (q *Queries) GetRecentSpawns(ctx context.Context, limit int32) ([]SpawnLog,
 		var i SpawnLog
 		if err := rows.Scan(
 			&i.ID,
-			&i.EncounterID,
 			&i.DexNumber,
-			&i.FormID,
-			&i.Latitude,
-			&i.Longitude,
+			&i.PokemonName,
+			&i.CityID,
+			&i.IvPct,
 			&i.IvAtk,
 			&i.IvDef,
 			&i.IvSta,
-			&i.IvPct,
 			&i.Cp,
 			&i.Level,
-			&i.Size,
-			&i.PvpGreatRank,
-			&i.PvpUltraRank,
-			&i.PvpMasterRank,
 			&i.IsShiny,
 			&i.IsShadow,
 			&i.WeatherBoosted,
+			&i.SizeLabel,
+			&i.PvpGreatRank,
+			&i.PvpUltraRank,
+			&i.PvpMasterRank,
 			&i.DespawnTime,
+			&i.DiscordChannel,
+			&i.DiscordMessageUrl,
 			&i.MatchedWatchlistID,
 			&i.Notified,
 			&i.ReceivedAt,

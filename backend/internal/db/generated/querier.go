@@ -17,7 +17,11 @@ type Querier interface {
 	GetPokemonByDex(ctx context.Context, dexNumber int32) (Pokemon, error)
 	// * Stub query for 01.2. Epic 03 (webhook handler) extends this file with
 	// * InsertSpawn (dedupe via encounter_id) and matched-rule updates.
-	GetRecentSpawns(ctx context.Context, limit int32) ([]SpawnLog, error)
+	GetRecentSpawns(ctx context.Context, arg GetRecentSpawnsParams) ([]SpawnLog, error)
+	ListEnabledChannelsByCity(ctx context.Context, cityID int32) ([]Channel, error)
+	ListEnabledChannelsByType(ctx context.Context, channelType ChannelType) ([]Channel, error)
+	ListEnabledCities(ctx context.Context) ([]City, error)
+	ListEnabledWatchlistByCityAndDex(ctx context.Context, arg ListEnabledWatchlistByCityAndDexParams) ([]Watchlist, error)
 	// * Stub query for 01.2. Epic 03 (matcher) extends this file.
 	// * Filter on enabled=true hits the watchlist_enabled_dex partial index.
 	ListEnabledWatchlistForDex(ctx context.Context, dexNumber int32) ([]Watchlist, error)

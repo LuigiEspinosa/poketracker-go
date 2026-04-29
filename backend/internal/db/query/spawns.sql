@@ -4,5 +4,7 @@
 -- name: GetRecentSpawns :many
 SELECT *
 FROM spawn_log
+WHERE sqlc.narg('city_id')::int IS NULL
+  OR city_id = sqlc.narg('city_id')
 ORDER BY received_at DESC
-LIMIT $1;
+LIMIT sqlc.arg('lim');

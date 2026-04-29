@@ -7,11 +7,74 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const listEnabledWatchlistByCityAndDex = `-- name: ListEnabledWatchlistByCityAndDex :many
+SELECT id, dex_number, form_id, city_id, label, channel_types, min_iv_pct, exact_atk, exact_def, exact_sta, min_cp, min_level, want_shiny_only, want_shadow_only, want_hundo_only, want_nundo_only, want_xxs_only, want_xxl_only, max_pvp_great_rank, max_pvp_ultra_rank, max_pvp_master_rank, fallback_notify_on_unknown, pushover_priority, enabled, created_at
+FROM watchlist
+WHERE dex_number = $1
+  AND enabled    = true
+  AND (city_id IS NULL OR city_id = $2)
+  AND channel_types && $3::channel_type[]
+`
+
+type ListEnabledWatchlistByCityAndDexParams struct {
+	DexNumber int32         `json:"dex_number"`
+	CityID    pgtype.Int4   `json:"city_id"`
+	Column3   []ChannelType `json:"column_3"`
+}
+
+func (q *Queries) ListEnabledWatchlistByCityAndDex(ctx context.Context, arg ListEnabledWatchlistByCityAndDexParams) ([]Watchlist, error) {
+	rows, err := q.db.Query(ctx, listEnabledWatchlistByCityAndDex, arg.DexNumber, arg.CityID, arg.Column3)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Watchlist{}
+	for rows.Next() {
+		var i Watchlist
+		if err := rows.Scan(
+			&i.ID,
+			&i.DexNumber,
+			&i.FormID,
+			&i.CityID,
+			&i.Label,
+			&i.ChannelTypes,
+			&i.MinIvPct,
+			&i.ExactAtk,
+			&i.ExactDef,
+			&i.ExactSta,
+			&i.MinCp,
+			&i.MinLevel,
+			&i.WantShinyOnly,
+			&i.WantShadowOnly,
+			&i.WantHundoOnly,
+			&i.WantNundoOnly,
+			&i.WantXxsOnly,
+			&i.WantXxlOnly,
+			&i.MaxPvpGreatRank,
+			&i.MaxPvpUltraRank,
+			&i.MaxPvpMasterRank,
+			&i.FallbackNotifyOnUnknown,
+			&i.PushoverPriority,
+			&i.Enabled,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const listEnabledWatchlistForDex = `-- name: ListEnabledWatchlistForDex :many
 
-SELECT id, dex_number, form_id, label, min_iv_pct, exact_atk, exact_def, exact_sta, min_cp, min_level, want_shiny_only, want_shadow_only, want_hundo_only, want_nundo_only, want_xxs_only, want_xxl_only, max_pvp_great_rank, max_pvp_ultra_rank, max_pvp_master_rank, fallback_notify_on_unknown, pushover_priority, enabled, created_at
+SELECT id, dex_number, form_id, city_id, label, channel_types, min_iv_pct, exact_atk, exact_def, exact_sta, min_cp, min_level, want_shiny_only, want_shadow_only, want_hundo_only, want_nundo_only, want_xxs_only, want_xxl_only, max_pvp_great_rank, max_pvp_ultra_rank, max_pvp_master_rank, fallback_notify_on_unknown, pushover_priority, enabled, created_at
 FROM watchlist
 WHERE dex_number = $1
   AND enabled = true
@@ -32,7 +95,9 @@ func (q *Queries) ListEnabledWatchlistForDex(ctx context.Context, dexNumber int3
 			&i.ID,
 			&i.DexNumber,
 			&i.FormID,
+			&i.CityID,
 			&i.Label,
+			&i.ChannelTypes,
 			&i.MinIvPct,
 			&i.ExactAtk,
 			&i.ExactDef,

@@ -11,7 +11,7 @@ import (
 
 const getPokemonByDex = `-- name: GetPokemonByDex :one
 
-SELECT dex_number, name, type_1, type_2, generation, sprite_url, shiny_sprite_url, available_in_go, can_be_shiny, can_be_shadow, can_be_lucky, has_xxs_size, has_xxl_size, pvp_great_relevant, pvp_ultra_relevant, pvp_master_relevant
+SELECT dex_number, name, name_lower, type_1, type_2, generation, sprite_url, shiny_sprite_url, available_in_go, can_be_shiny, can_be_shadow, can_be_lucky, has_xxs_size, has_xxl_size, pvp_great_relevant, pvp_ultra_relevant, pvp_master_relevant
 FROM pokemon
 WHERE dex_number = $1
 `
@@ -23,6 +23,7 @@ func (q *Queries) GetPokemonByDex(ctx context.Context, dexNumber int32) (Pokemon
 	err := row.Scan(
 		&i.DexNumber,
 		&i.Name,
+		&i.NameLower,
 		&i.Type1,
 		&i.Type2,
 		&i.Generation,

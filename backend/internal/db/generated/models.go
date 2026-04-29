@@ -5,8 +5,77 @@
 package db
 
 import (
+	"database/sql/driver"
+	"fmt"
+
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+type ChannelType string
+
+const (
+	ChannelTypeIv100     ChannelType = "iv100"
+	ChannelTypeIv0       ChannelType = "iv0"
+	ChannelTypePvpGreat  ChannelType = "pvp_great"
+	ChannelTypePvpUltra  ChannelType = "pvp_ultra"
+	ChannelTypePvpMaster ChannelType = "pvp_master"
+	ChannelTypeShiny     ChannelType = "shiny"
+	ChannelTypeRaids     ChannelType = "raids"
+	ChannelTypeGeneral   ChannelType = "general"
+)
+
+func (e *ChannelType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ChannelType(s)
+	case string:
+		*e = ChannelType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ChannelType: %T", src)
+	}
+	return nil
+}
+
+type NullChannelType struct {
+	ChannelType ChannelType `json:"channel_type"`
+	Valid       bool        `json:"valid"` // Valid is true if ChannelType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullChannelType) Scan(value interface{}) error {
+	if value == nil {
+		ns.ChannelType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ChannelType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullChannelType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ChannelType), nil
+}
+
+type Channel struct {
+	ID               int32              `json:"id"`
+	DiscordChannelID string             `json:"discord_channel_id"`
+	ChannelType      ChannelType        `json:"channel_type"`
+	CityID           int32              `json:"city_id"`
+	Display          string             `json:"display"`
+	Enabled          bool               `json:"enabled"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+type City struct {
+	ID        int32              `json:"id"`
+	Slug      string             `json:"slug"`
+	Display   string             `json:"display"`
+	Enabled   bool               `json:"enabled"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
 
 type Collection struct {
 	ID                int32              `json:"id"`
@@ -45,6 +114,7 @@ type CollectionCostume struct {
 type Pokemon struct {
 	DexNumber         int32       `json:"dex_number"`
 	Name              string      `json:"name"`
+	NameLower         string      `json:"name_lower"`
 	Type1             string      `json:"type_1"`
 	Type2             pgtype.Text `json:"type_2"`
 	Generation        int16       `json:"generation"`
@@ -86,25 +156,25 @@ type PokemonForm struct {
 
 type SpawnLog struct {
 	ID                 int64              `json:"id"`
-	EncounterID        string             `json:"encounter_id"`
 	DexNumber          int32              `json:"dex_number"`
-	FormID             pgtype.Int4        `json:"form_id"`
-	Latitude           float64            `json:"latitude"`
-	Longitude          float64            `json:"longitude"`
+	PokemonName        string             `json:"pokemon_name"`
+	CityID             pgtype.Int4        `json:"city_id"`
+	IvPct              pgtype.Numeric     `json:"iv_pct"`
 	IvAtk              pgtype.Int2        `json:"iv_atk"`
 	IvDef              pgtype.Int2        `json:"iv_def"`
 	IvSta              pgtype.Int2        `json:"iv_sta"`
-	IvPct              pgtype.Numeric     `json:"iv_pct"`
 	Cp                 pgtype.Int4        `json:"cp"`
 	Level              pgtype.Int2        `json:"level"`
-	Size               pgtype.Int2        `json:"size"`
-	PvpGreatRank       pgtype.Int2        `json:"pvp_great_rank"`
-	PvpUltraRank       pgtype.Int2        `json:"pvp_ultra_rank"`
-	PvpMasterRank      pgtype.Int2        `json:"pvp_master_rank"`
 	IsShiny            bool               `json:"is_shiny"`
 	IsShadow           bool               `json:"is_shadow"`
 	WeatherBoosted     bool               `json:"weather_boosted"`
+	SizeLabel          pgtype.Text        `json:"size_label"`
+	PvpGreatRank       pgtype.Int2        `json:"pvp_great_rank"`
+	PvpUltraRank       pgtype.Int2        `json:"pvp_ultra_rank"`
+	PvpMasterRank      pgtype.Int2        `json:"pvp_master_rank"`
 	DespawnTime        pgtype.Timestamptz `json:"despawn_time"`
+	DiscordChannel     pgtype.Text        `json:"discord_channel"`
+	DiscordMessageUrl  pgtype.Text        `json:"discord_message_url"`
 	MatchedWatchlistID pgtype.Int4        `json:"matched_watchlist_id"`
 	Notified           bool               `json:"notified"`
 	ReceivedAt         pgtype.Timestamptz `json:"received_at"`
@@ -114,8 +184,10 @@ type Watchlist struct {
 	ID                      int32              `json:"id"`
 	DexNumber               int32              `json:"dex_number"`
 	FormID                  pgtype.Int4        `json:"form_id"`
-	Label                   pgtype.Text        `json:"label"`
-	MinIvPct                pgtype.Int2        `json:"min_iv_pct"`
+	CityID                  pgtype.Int4        `json:"city_id"`
+	Label                   string             `json:"label"`
+	ChannelTypes            []ChannelType      `json:"channel_types"`
+	MinIvPct                pgtype.Numeric     `json:"min_iv_pct"`
 	ExactAtk                pgtype.Int2        `json:"exact_atk"`
 	ExactDef                pgtype.Int2        `json:"exact_def"`
 	ExactSta                pgtype.Int2        `json:"exact_sta"`
