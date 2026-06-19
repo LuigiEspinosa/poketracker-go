@@ -5,19 +5,23 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	db "github.com/LuigiEspinosa/poketracker-go/backend/internal/db/generated"
 )
 
 type Config struct {
-	DryRun					bool
-	CacheDir				string
-	IndexLimit			int
-	DatabaseURL			string
-	PokeAPIBaseURL	string
-	RateInterval		time.Duration
-	WorkerPoolSize	int
+	DryRun         bool
+	CacheDir       string
+	IndexLimit     int
+	DatabaseURL    string
+	PokeAPIBaseURL string
+	RateInterval   time.Duration
+	WorkerPoolSize int
 }
 
 func Run(ctx context.Context, cfg Config) error {
@@ -61,8 +65,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	if err := runStage(ctx, pool, "upsert_pokemon", func(ctx context.Context, tx pgx.Tx) error {
-		slog.Info("stage upsert_pokemon", "pending_count", len(details))
-		return nil
+		return upsertPokemon(ctx, tx, details)
 	}); err != nil {
 		return err
 	}
@@ -107,4 +110,152 @@ func runStage(ctx context.Context, pool *pgxpool.Pool, name string, fn func(cont
 		return fmt.Errorf("commit %s: %w", name, err)
 	}
 	return nil
+}
+
+const (
+	pokemonBatchSize  = 100
+	pokemonBatchSleep = 50 * time.Millisecond
+)
+
+// upsertPokemon UPSERTs the PokéAPI base catalog. It filters to national-dex base
+// species (§7), maps each to a row (skipping critical-field gaps, AC 3), then
+// UPSERTs in batches of 100 (AC 6). Each batch runs inside a SAVEPOINT so a single
+// failing batch rolls back in isolation without aborting the whole seed (AC 4).
+func upsertPokemon(ctx context.Context, tx pgx.Tx, details []PokeAPIPokemon) error {
+	rows := make([]db.UpsertPokemonParams, 0, len(details))
+	skipped := 0
+	for _, p := range details {
+		if !p.IsBaseSpecies() {
+			continue
+		}
+		row, ok := toPokemonRow(p)
+		if !ok {
+			skipped++
+			continue
+		}
+		rows = append(rows, row)
+	}
+
+	if len(details) > 0 && len(rows) == 0 {
+		slog.Warn("upsert_pokemon: all fetched entries filtered or skipped; nothing to upsert",
+			"fetched", len(details), "skipped", skipped)
+	}
+
+	upserted := 0
+	for start := 0; start < len(rows); start += pokemonBatchSize {
+		end := min(start+pokemonBatchSize, len(rows))
+		batch := rows[start:end]
+
+		// pgx v5: tx.Begin on an open transaction issues a real SAVEPOINT.
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("savepoint: %w", err)
+		}
+
+		var batchErr error
+		res := db.New(sp).UpsertPokemon(ctx, batch)
+		res.Exec(func(_ int, err error) {
+			if err != nil && batchErr == nil {
+				batchErr = err
+			}
+		})
+		// res.Exec drains and closes the batch results, so the connection is clean
+		// before we RELEASE (Commit) or ROLLBACK TO (Rollback) the savepoint.
+		if batchErr != nil {
+			if rbErr := sp.Rollback(ctx); rbErr != nil {
+				return fmt.Errorf("rollback savepoint after batch error %v: %w", batchErr, rbErr)
+			}
+			slog.Warn("upsert_pokemon batch failed; rolled back",
+				"batch_start", start, "batch_size", len(batch), "err", batchErr.Error())
+			continue
+		}
+		if err := sp.Commit(ctx); err != nil {
+			return fmt.Errorf("release savepoint: %w", err)
+		}
+		upserted += len(batch)
+
+		// AC 6: brief pause between batches so the seed doesn't monopolise the
+		// connection and starve the bot's 60s poll under statement_timeout = 5s.
+		if end < len(rows) {
+			time.Sleep(pokemonBatchSleep)
+		}
+	}
+
+	slog.Info("stage upsert_pokemon",
+		"rows_upserted", upserted, "skipped", skipped, "candidates", len(rows))
+	return nil
+}
+
+// toPokemonRow maps a base PokéAPI species to an UpsertPokemon row. It returns
+// ok=false (the caller logs a warn + skips) when a NOT NULL / critical field is
+// missing, so a partial or garbage row is never inserted (AC 3, Dev Notes §4).
+func toPokemonRow(p PokeAPIPokemon) (db.UpsertPokemonParams, bool) {
+	if p.ID <= 0 {
+		slog.Warn("seed skip: missing dex_number", "name", p.Name)
+		return db.UpsertPokemonParams{}, false
+	}
+
+	name := p.DisplayName
+	if name == "" {
+		name = titleizeSlug(p.Name) // fallback when species names[] lacks an English entry
+	}
+	if name == "" {
+		slog.Warn("seed skip: missing name", "dex", p.ID)
+		return db.UpsertPokemonParams{}, false
+	}
+
+	type1 := typeBySlot(p, 1)
+	if type1 == "" {
+		slog.Warn("seed skip: missing type_1", "dex", p.ID, "name", name)
+		return db.UpsertPokemonParams{}, false
+	}
+
+	if p.Sprites.FrontDefault == "" {
+		slog.Warn("seed skip: missing sprite_url", "dex", p.ID, "name", name)
+		return db.UpsertPokemonParams{}, false
+	}
+
+	if p.Generation == 0 {
+		slog.Warn("seed skip: unresolved generation", "dex", p.ID, "name", name)
+		return db.UpsertPokemonParams{}, false
+	}
+
+	return db.UpsertPokemonParams{
+		DexNumber:      int32(p.ID),
+		Name:           name,
+		NameLower:      p.NameLower(),
+		Type1:          type1,
+		Type2:          optText(typeBySlot(p, 2)),
+		Generation:     p.Generation,
+		SpriteUrl:      p.Sprites.FrontDefault,
+		ShinySpriteUrl: optText(p.Sprites.FrontShiny),
+	}, true
+}
+
+func typeBySlot(p PokeAPIPokemon, slot int) string {
+	for _, t := range p.Types {
+		if t.Slot == slot {
+			return t.Type.Name
+		}
+	}
+	return ""
+}
+
+// optText maps an optional string to a nullable pgtype.Text: empty → SQL NULL.
+func optText(s string) pgtype.Text {
+	if s == "" {
+		return pgtype.Text{Valid: false}
+	}
+	return pgtype.Text{String: s, Valid: true}
+}
+
+// titleizeSlug upper-cases the first rune of a slug as a last-resort display name
+// ("mr-mime" → "Mr-mime"); the species English name (DisplayName) is preferred.
+func titleizeSlug(slug string) string {
+	if slug == "" {
+		return ""
+	}
+	r := []rune(slug)
+	r[0] = unicode.ToUpper(r[0])
+	return string(r)
 }

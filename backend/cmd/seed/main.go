@@ -14,9 +14,9 @@ import (
 
 func main() {
 	var (
-		dryRun 		= flag.Bool("dry-run", false, "print counts only; skip DB writes")
-		cacheDir 	= flag.String("cache-dir", "./.cache/pokeapi", "on-disk cache for PokeAPI JSON")
-		limit			= flag.Int("limit", 2000, "PokeAPI index page size (cap on Pokemon fetched); 0 = skip fetch, run bootstrap stages only")
+		dryRun   = flag.Bool("dry-run", false, "print counts only; skip DB writes")
+		cacheDir = flag.String("cache-dir", "./.cache/pokeapi", "on-disk cache for PokeAPI JSON")
+		limit    = flag.Int("limit", 2000, "PokeAPI index page size (cap on Pokemon fetched); 0 = skip fetch, run bootstrap stages only")
 	)
 	flag.Parse()
 
@@ -27,13 +27,13 @@ func main() {
 	defer cancel()
 
 	cfg := seed.Config{
-		DryRun:					*dryRun,
-		CacheDir:				*cacheDir,
-		IndexLimit:			*limit,
-		DatabaseURL:		os.Getenv("DATABASE_URL"),
-		PokeAPIBaseURL:	"http://pokeapi.co/api/v2",
-		RateInterval:		700 * time.Millisecond,
-		WorkerPoolSize:	4,
+		DryRun:         *dryRun,
+		CacheDir:       *cacheDir,
+		IndexLimit:     *limit,
+		DatabaseURL:    os.Getenv("DATABASE_URL"),
+		PokeAPIBaseURL: "https://pokeapi.co/api/v2",
+		RateInterval:   700 * time.Millisecond,
+		WorkerPoolSize: 4,
 	}
 
 	if err := seed.Run(ctx, cfg); err != nil {

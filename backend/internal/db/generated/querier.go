@@ -13,7 +13,7 @@ type Querier interface {
 	// ! form_id is nullable. IS NOT DISTINCT FROM treats NULL = NULL, matching
 	// ! COALESCE(form_id, 0) semantics baked into the collection_uniq index.
 	GetCollectionEntry(ctx context.Context, arg GetCollectionEntryParams) (Collection, error)
-	// * Stub query for 01.2. Epic 02 will extend with list + filter queries.
+	// * Catalog queries. 01.1 adds the PokéAPI base UPSERT; Epic 02 will extend with list + filter queries.
 	GetPokemonByDex(ctx context.Context, dexNumber int32) (Pokemon, error)
 	// * Stub query for 01.2. Epic 03 (webhook handler) extends this file with
 	// * InsertSpawn (dedupe via encounter_id) and matched-rule updates.
@@ -25,6 +25,12 @@ type Querier interface {
 	// * Stub query for 01.2. Epic 03 (matcher) extends this file.
 	// * Filter on enabled=true hits the watchlist_enabled_dex partial index.
 	ListEnabledWatchlistForDex(ctx context.Context, dexNumber int32) ([]Watchlist, error)
+	// ! 01.1 owns ONLY the PokéAPI base columns. The GO-flag columns
+	// ! (available_in_go, can_be_*, has_*_size, pvp_*_relevant) are owned by 01.2
+	// ! (PokeMiners merge) — they MUST NOT appear in DO UPDATE, or a full re-seed
+	// ! (1.1 runs before 1.2) would reset them to DEFAULT false every run, breaking
+	// ! idempotency (Dev Notes §3). On a fresh INSERT they take their schema DEFAULT.
+	UpsertPokemon(ctx context.Context, arg []UpsertPokemonParams) *UpsertPokemonBatchResults
 }
 
 var _ Querier = (*Queries)(nil)

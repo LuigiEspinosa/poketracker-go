@@ -16,7 +16,7 @@ FROM pokemon
 WHERE dex_number = $1
 `
 
-// * Stub query for 01.2. Epic 02 will extend with list + filter queries.
+// * Catalog queries. 01.1 adds the PokéAPI base UPSERT; Epic 02 will extend with list + filter queries.
 func (q *Queries) GetPokemonByDex(ctx context.Context, dexNumber int32) (Pokemon, error) {
 	row := q.db.QueryRow(ctx, getPokemonByDex, dexNumber)
 	var i Pokemon
