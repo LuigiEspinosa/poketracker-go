@@ -24,3 +24,25 @@ ON CONFLICT (dex_number) DO UPDATE SET
   generation       = EXCLUDED.generation,
   sprite_url       = EXCLUDED.sprite_url,
   shiny_sprite_url = EXCLUDED.shiny_sprite_url;
+
+-- name: ListPokemonDexNumbers :many
+-- 01.2 merge driver: every catalog dex must get its nine GO flags set explicitly
+-- each run (defaulting to false), so a flag removed upstream clears back to false.
+SELECT dex_number FROM pokemon ORDER BY dex_number;
+
+-- name: UpdateGoFlags :batchexec
+-- ! 01.2 owns ONLY the GO-flag columns. Base columns (name, name_lower, type_*,
+-- ! generation, sprite_*) are owned by 01.1 — they MUST NOT appear here, the mirror
+-- ! of the rule in UpsertPokemon. Every flag is set explicitly each run so a flag
+-- ! removed upstream clears back to false (FR-DATA-03).
+UPDATE pokemon SET
+  available_in_go     = $2,
+  can_be_shiny        = $3,
+  can_be_shadow       = $4,
+  can_be_lucky        = $5,
+  has_xxs_size        = $6,
+  has_xxl_size        = $7,
+  pvp_great_relevant  = $8,
+  pvp_ultra_relevant  = $9,
+  pvp_master_relevant = $10
+WHERE dex_number = $1;

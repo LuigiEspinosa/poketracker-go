@@ -253,16 +253,25 @@ const (
 )
 
 func (f *pokeAPIFetcher) get(ctx context.Context, url string, out any) error {
+	return getJSON(ctx, f.client, f.limiter, "pokeapi", url, out)
+}
+
+// getJSON performs a rate-limited GET and decodes the JSON body into out. It
+// retries HTTP 429 with exponential backoff, honouring Retry-After when present
+// (AC 2). source labels the upstream in errors and logs ("pokeapi", "pogoapi");
+// lifting it to a package helper keeps that retry logic in exactly one place so
+// the pogoapi fetcher (01.2) reuses it instead of duplicating it (Dev Notes §8).
+func getJSON(ctx context.Context, client *http.Client, limiter *rate.Limiter, source, url string, out any) error {
 	backoff := baseBackoff
 	for attempt := 1; ; attempt++ {
-		if err := f.limiter.Wait(ctx); err != nil {
+		if err := limiter.Wait(ctx); err != nil {
 			return err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return err
 		}
-		resp, err := f.client.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return err
 		}
@@ -275,10 +284,10 @@ func (f *pokeAPIFetcher) get(ctx context.Context, url string, out any) error {
 			}
 			resp.Body.Close()
 			if attempt >= maxGetAttempts {
-				return fmt.Errorf("pokeapi %s: status 429 after %d attempts", url, attempt)
+				return fmt.Errorf("%s %s: status 429 after %d attempts", source, url, attempt)
 			}
-			slog.Warn("pokeapi rate limited; backing off",
-				"url", url, "attempt", attempt, "wait", wait.String())
+			slog.Warn("rate limited; backing off",
+				"source", source, "url", url, "attempt", attempt, "wait", wait.String())
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
@@ -291,7 +300,7 @@ func (f *pokeAPIFetcher) get(ctx context.Context, url string, out any) error {
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			resp.Body.Close()
-			return fmt.Errorf("pokeapi %s: status %d: %s", url, resp.StatusCode, body)
+			return fmt.Errorf("%s %s: status %d: %s", source, url, resp.StatusCode, body)
 		}
 
 		err = json.NewDecoder(resp.Body).Decode(out)

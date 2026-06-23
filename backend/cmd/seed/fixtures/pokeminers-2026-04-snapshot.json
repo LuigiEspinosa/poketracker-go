@@ -1,0 +1,18 @@
+{
+  "_comment": "Consolidated pogoapi.net snapshot for the Story 1.2 merge integration test (AC 7). Top-level keys are the pogoapi endpoint filenames; each maps to the id-keyed object that endpoint returns. The integration test serves each value at /<filename> via httptest. Includes dex 92 (Gastly), 129 (Magikarp), 150 (Mewtwo), 280 (Ralts) so the four story spot-checks pass; PvP relevance for 150/280 comes from the embedded curated list, not this file. Refresh from live pogoapi if the upstream shape drifts (SEED-04).",
+  "released_pokemon.json": {
+    "16": {"id": 16, "name": "Pidgey"},
+    "92": {"id": 92, "name": "Gastly"},
+    "129": {"id": 129, "name": "Magikarp"},
+    "150": {"id": 150, "name": "Mewtwo"},
+    "280": {"id": 280, "name": "Ralts"}
+  },
+  "shiny_pokemon.json": {
+    "92": {"id": 92, "name": "Gastly", "found_wild": true, "found_raid": false, "found_egg": false, "found_research": false, "found_evolution": false},
+    "280": {"id": 280, "name": "Ralts", "found_wild": true, "found_raid": false, "found_egg": true, "found_research": false, "found_evolution": false}
+  },
+  "shadow_pokemon.json": {
+    "92": {"id": 92, "name": "Gastly"},
+    "150": {"id": 150, "name": "Mewtwo"}
+  }
+}

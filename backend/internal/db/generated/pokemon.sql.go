@@ -41,3 +41,29 @@ func (q *Queries) GetPokemonByDex(ctx context.Context, dexNumber int32) (Pokemon
 	)
 	return i, err
 }
+
+const listPokemonDexNumbers = `-- name: ListPokemonDexNumbers :many
+SELECT dex_number FROM pokemon ORDER BY dex_number
+`
+
+// 01.2 merge driver: every catalog dex must get its nine GO flags set explicitly
+// each run (defaulting to false), so a flag removed upstream clears back to false.
+func (q *Queries) ListPokemonDexNumbers(ctx context.Context) ([]int32, error) {
+	rows, err := q.db.Query(ctx, listPokemonDexNumbers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int32{}
+	for rows.Next() {
+		var dex_number int32
+		if err := rows.Scan(&dex_number); err != nil {
+			return nil, err
+		}
+		items = append(items, dex_number)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

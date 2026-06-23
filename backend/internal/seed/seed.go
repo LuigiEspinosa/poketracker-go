@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 	"unicode"
 
@@ -17,9 +18,11 @@ import (
 type Config struct {
 	DryRun         bool
 	CacheDir       string
+	Refresh        bool
 	IndexLimit     int
 	DatabaseURL    string
 	PokeAPIBaseURL string
+	PogoAPIBaseURL string
 	RateInterval   time.Duration
 	WorkerPoolSize int
 }
@@ -27,7 +30,7 @@ type Config struct {
 func Run(ctx context.Context, cfg Config) error {
 	start := time.Now()
 
-	cache, err := newDiskCache(cfg.CacheDir)
+	cache, err := newDiskCache(cfg.CacheDir, cfg.Refresh)
 	if err != nil {
 		return fmt.Errorf("cache init: %w", err)
 	}
@@ -44,8 +47,22 @@ func Run(ctx context.Context, cfg Config) error {
 		slog.Info("pokeapi fetch skipped", "reason", "limit_is_zero")
 	}
 
+	// AC 4 / §8: the pogoapi files are small — always fetch them in full, regardless
+	// of --limit, so the GO flags can be refreshed even on a merge-only run
+	// (--limit 0) against an already-seeded catalog.
+	pogo := newPogoFetcher(cfg.PogoAPIBaseURL, cfg.RateInterval, cache)
+	goFlags, err := pogo.FetchGoFlags(ctx)
+	if err != nil {
+		return fmt.Errorf("fetch go flags: %w", err)
+	}
+	slog.Info("pogoapi fetch complete",
+		"released", len(goFlags.Released), "shiny", len(goFlags.Shiny), "shadow", len(goFlags.Shadow),
+		"pvp_great", len(goFlags.PvPGreat), "pvp_ultra", len(goFlags.PvPUltra), "pvp_master", len(goFlags.PvPMaster))
+
 	if cfg.DryRun {
-		slog.Info("dry-run: skipping DB writes", "would_upsert_pokemon", len(details))
+		slog.Info("dry-run: skipping DB writes",
+			"would_upsert_pokemon", len(details),
+			"would_update_go_flags", len(goFlags.Released))
 		return nil
 	}
 
@@ -66,6 +83,14 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if err := runStage(ctx, pool, "upsert_pokemon", func(ctx context.Context, tx pgx.Tx) error {
 		return upsertPokemon(ctx, tx, details)
+	}); err != nil {
+		return err
+	}
+	// merge_go_flags runs AFTER upsert_pokemon: it UPDATEs the rows that stage just
+	// inserted (Dev Notes §1). Ordering matters — a merge before the upsert would hit
+	// an empty (or stale) catalog.
+	if err := runStage(ctx, pool, "merge_go_flags", func(ctx context.Context, tx pgx.Tx) error {
+		return mergeGoFlags(ctx, tx, goFlags)
 	}); err != nil {
 		return err
 	}
@@ -184,6 +209,146 @@ func upsertPokemon(ctx context.Context, tx pgx.Tx, details []PokeAPIPokemon) err
 	slog.Info("stage upsert_pokemon",
 		"rows_upserted", upserted, "skipped", skipped, "candidates", len(rows))
 	return nil
+}
+
+// mergeGoFlags is the 01.2 sibling of upsertPokemon. It sets every one of the nine
+// GO-flag columns on EVERY pokemon row each run, so a flag that disappears upstream
+// flips back to false (FR-DATA-03, AC 2). It lists all catalog dex numbers, maps
+// each to the full nine-flag tuple via goFlagsFor (defaulting absent data to false),
+// then UPDATEs in batches of 100 inside per-batch SAVEPOINTs with a brief inter-batch
+// sleep — the same discipline upsertPokemon uses so the merge never starves the bot's
+// 60s poll under statement_timeout = 5s (AC 6). It writes ONLY the GO-flag columns,
+// never a base column owned by 01.1 (AC 2).
+func mergeGoFlags(ctx context.Context, tx pgx.Tx, data GoFlagData) error {
+	dexes, err := db.New(tx).ListPokemonDexNumbers(ctx)
+	if err != nil {
+		return fmt.Errorf("list dex numbers: %w", err)
+	}
+
+	// SEED-08 (seed-side visibility): surface species pogoapi reports as released
+	// that the catalog does not know yet, so drift shows up in logs instead of
+	// vanishing. The parser-side unrecognised_pokemon_shortcode warn is Epic 02's.
+	known := make(map[int32]bool, len(dexes))
+	for _, d := range dexes {
+		known[d] = true
+	}
+	releasedAbsent := make(map[int32]bool)
+	for d := range data.Released {
+		if !known[d] {
+			releasedAbsent[d] = true
+		}
+	}
+	if len(releasedAbsent) > 0 {
+		slog.Warn("merge_go_flags: released species absent from catalog (SEED-08)",
+			"count", len(releasedAbsent), "dexes", sortedDexSample(releasedAbsent, 50))
+	}
+
+	// Curated PvP relevance is hand-maintained out-of-band (Dev Notes §5), so it can
+	// drift ahead of a GO release: a dex PvPoke ranks but pogoapi has not marked
+	// released yet would persist pvp_*_relevant=true with available_in_go=false. The
+	// flags stay independent (editorial) but we warn so the maintainer can spot the
+	// drift and refresh the list. (Review decision, 2026-06-23.)
+	pvpUnreleased := make(map[int32]bool)
+	for _, set := range []map[int32]bool{data.PvPGreat, data.PvPUltra, data.PvPMaster} {
+		for d := range set {
+			if !data.Released[d] {
+				pvpUnreleased[d] = true
+			}
+		}
+	}
+	if len(pvpUnreleased) > 0 {
+		slog.Warn("merge_go_flags: curated PvP dex not in pogoapi released set (editorial drift)",
+			"count", len(pvpUnreleased), "dexes", sortedDexSample(pvpUnreleased, 50))
+	}
+
+	rows := make([]db.UpdateGoFlagsParams, 0, len(dexes))
+	for _, dex := range dexes {
+		rows = append(rows, goFlagsFor(dex, data))
+	}
+
+	updated := 0
+	for start := 0; start < len(rows); start += pokemonBatchSize {
+		end := min(start+pokemonBatchSize, len(rows))
+		batch := rows[start:end]
+
+		// pgx v5: tx.Begin on an open transaction issues a real SAVEPOINT.
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("savepoint: %w", err)
+		}
+
+		var batchErr error
+		res := db.New(sp).UpdateGoFlags(ctx, batch)
+		res.Exec(func(_ int, err error) {
+			if err != nil && batchErr == nil {
+				batchErr = err
+			}
+		})
+		// res.Exec drains and closes the batch results, so the connection is clean
+		// before we RELEASE (Commit) or ROLLBACK TO (Rollback) the savepoint.
+		if batchErr != nil {
+			if rbErr := sp.Rollback(ctx); rbErr != nil {
+				return fmt.Errorf("rollback savepoint after batch error %v: %w", batchErr, rbErr)
+			}
+			slog.Warn("merge_go_flags batch failed; rolled back",
+				"batch_start", start, "batch_size", len(batch), "err", batchErr.Error())
+			continue
+		}
+		if err := sp.Commit(ctx); err != nil {
+			return fmt.Errorf("release savepoint: %w", err)
+		}
+		updated += len(batch)
+
+		// AC 6: brief pause between batches so the merge doesn't monopolise the
+		// connection and starve the bot's 60s poll under statement_timeout = 5s.
+		if end < len(rows) {
+			time.Sleep(pokemonBatchSleep)
+		}
+	}
+
+	slog.Info("stage merge_go_flags",
+		"rows_updated", updated, "candidates", len(rows),
+		"released_absent", len(releasedAbsent), "pvp_unreleased", len(pvpUnreleased))
+	return nil
+}
+
+// goFlagsFor computes the full nine-flag tuple for one dex from the merged
+// GoFlagData. Every flag defaults to false, so a dex absent from a set clears that
+// flag back to false on each run (FR-DATA-03, §2). It is pure — the same
+// input-value→params shape as toPokemonRow — so it is table-testable in isolation.
+func goFlagsFor(dex int32, data GoFlagData) db.UpdateGoFlagsParams {
+	available := data.Released[dex]
+	return db.UpdateGoFlagsParams{
+		DexNumber:     dex,
+		AvailableInGo: available,
+		CanBeShiny:    data.Shiny[dex],
+		CanBeShadow:   data.Shadow[dex],
+		// §3: every released, tradeable species can become lucky; there is no clean
+		// per-dex source, so approximate as availability for v1.
+		CanBeLucky: available, // TODO(v2): curated lucky-exclusion list
+		// §4: all released species are XXS/XXL-eligible since 2023-01-17, so the size
+		// flags need no fetch — they equal availability (Magikarp 129 → t|t falls out).
+		HasXxsSize:        available,
+		HasXxlSize:        available,
+		PvpGreatRelevant:  data.PvPGreat[dex],
+		PvpUltraRelevant:  data.PvPUltra[dex],
+		PvpMasterRelevant: data.PvPMaster[dex],
+	}
+}
+
+// sortedDexSample returns up to max dex numbers from set, ascending — a bounded,
+// deterministic sample for logging drift sets (SEED-08 / curated-PvP drift) without
+// flooding the log when a whole generation is missing.
+func sortedDexSample(set map[int32]bool, max int) []int32 {
+	out := make([]int32, 0, len(set))
+	for d := range set {
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) > max {
+		out = out[:max]
+	}
+	return out
 }
 
 // toPokemonRow maps a base PokéAPI species to an UpsertPokemon row. It returns

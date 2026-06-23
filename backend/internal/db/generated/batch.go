@@ -17,6 +17,85 @@ var (
 	ErrBatchAlreadyClosed = errors.New("batch already closed")
 )
 
+const updateGoFlags = `-- name: UpdateGoFlags :batchexec
+UPDATE pokemon SET
+  available_in_go     = $2,
+  can_be_shiny        = $3,
+  can_be_shadow       = $4,
+  can_be_lucky        = $5,
+  has_xxs_size        = $6,
+  has_xxl_size        = $7,
+  pvp_great_relevant  = $8,
+  pvp_ultra_relevant  = $9,
+  pvp_master_relevant = $10
+WHERE dex_number = $1
+`
+
+type UpdateGoFlagsBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type UpdateGoFlagsParams struct {
+	DexNumber         int32 `json:"dex_number"`
+	AvailableInGo     bool  `json:"available_in_go"`
+	CanBeShiny        bool  `json:"can_be_shiny"`
+	CanBeShadow       bool  `json:"can_be_shadow"`
+	CanBeLucky        bool  `json:"can_be_lucky"`
+	HasXxsSize        bool  `json:"has_xxs_size"`
+	HasXxlSize        bool  `json:"has_xxl_size"`
+	PvpGreatRelevant  bool  `json:"pvp_great_relevant"`
+	PvpUltraRelevant  bool  `json:"pvp_ultra_relevant"`
+	PvpMasterRelevant bool  `json:"pvp_master_relevant"`
+}
+
+// ! 01.2 owns ONLY the GO-flag columns. Base columns (name, name_lower, type_*,
+// ! generation, sprite_*) are owned by 01.1 — they MUST NOT appear here, the mirror
+// ! of the rule in UpsertPokemon. Every flag is set explicitly each run so a flag
+// ! removed upstream clears back to false (FR-DATA-03).
+func (q *Queries) UpdateGoFlags(ctx context.Context, arg []UpdateGoFlagsParams) *UpdateGoFlagsBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.DexNumber,
+			a.AvailableInGo,
+			a.CanBeShiny,
+			a.CanBeShadow,
+			a.CanBeLucky,
+			a.HasXxsSize,
+			a.HasXxlSize,
+			a.PvpGreatRelevant,
+			a.PvpUltraRelevant,
+			a.PvpMasterRelevant,
+		}
+		batch.Queue(updateGoFlags, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &UpdateGoFlagsBatchResults{br, len(arg), false}
+}
+
+func (b *UpdateGoFlagsBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *UpdateGoFlagsBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
 const upsertPokemon = `-- name: UpsertPokemon :batchexec
 INSERT INTO pokemon (
   dex_number, name, name_lower, type_1, type_2, generation, sprite_url, shiny_sprite_url

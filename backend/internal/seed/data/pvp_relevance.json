@@ -1,0 +1,22 @@
+{
+  "_comment": "Curated PvP-relevance snapshot seeded from PvPoke great/ultra/master top tiers (Story 1.2 Dev Notes §5). This is editorial data that is NOT carried by any single upstream boolean, so it is a committed snapshot to refresh when the meta shifts — the same maintenance posture ADR-006 accepts for the costume catalog. Values are National Pokedex numbers. Hard invariants the seed spot-checks depend on: 280 (Ralts) must appear in great, 150 (Mewtwo) must appear in master. Unknown keys like this one are ignored by the loader.",
+  "great": [
+    3, 15, 40, 62, 80, 87, 91, 97, 105, 108,
+    131, 154, 160, 164, 171, 184, 195, 197, 227, 242,
+    260, 279, 280, 282, 288, 302, 308, 334, 340, 346,
+    350, 379, 411, 423, 452, 460, 475, 488, 497, 503,
+    560, 593, 596, 618, 630, 660, 663, 709, 748, 862
+  ],
+  "ultra": [
+    3, 6, 18, 36, 62, 68, 89, 130, 131, 143,
+    144, 149, 197, 208, 260, 282, 365, 376, 379, 395,
+    448, 452, 460, 462, 472, 473, 487, 488, 560, 593,
+    638, 640, 658, 663, 706, 709, 748, 788, 862, 865
+  ],
+  "master": [
+    130, 143, 149, 150, 248, 249, 250, 260, 376, 382,
+    383, 384, 445, 448, 462, 466, 468, 473, 483, 484,
+    487, 530, 643, 644, 645, 646, 700, 716, 717, 718,
+    791, 792, 800, 809, 888, 889
+  ]
+}

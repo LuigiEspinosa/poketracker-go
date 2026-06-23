@@ -25,6 +25,14 @@ type Querier interface {
 	// * Stub query for 01.2. Epic 03 (matcher) extends this file.
 	// * Filter on enabled=true hits the watchlist_enabled_dex partial index.
 	ListEnabledWatchlistForDex(ctx context.Context, dexNumber int32) ([]Watchlist, error)
+	// 01.2 merge driver: every catalog dex must get its nine GO flags set explicitly
+	// each run (defaulting to false), so a flag removed upstream clears back to false.
+	ListPokemonDexNumbers(ctx context.Context) ([]int32, error)
+	// ! 01.2 owns ONLY the GO-flag columns. Base columns (name, name_lower, type_*,
+	// ! generation, sprite_*) are owned by 01.1 — they MUST NOT appear here, the mirror
+	// ! of the rule in UpsertPokemon. Every flag is set explicitly each run so a flag
+	// ! removed upstream clears back to false (FR-DATA-03).
+	UpdateGoFlags(ctx context.Context, arg []UpdateGoFlagsParams) *UpdateGoFlagsBatchResults
 	// ! 01.1 owns ONLY the PokéAPI base columns. The GO-flag columns
 	// ! (available_in_go, can_be_*, has_*_size, pvp_*_relevant) are owned by 01.2
 	// ! (PokeMiners merge) — they MUST NOT appear in DO UPDATE, or a full re-seed
