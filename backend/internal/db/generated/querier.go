@@ -9,6 +9,18 @@ import (
 )
 
 type Querier interface {
+	// AC 5 / SCHEMA-03: clear caught_shiny on a collection row whose costume is now
+	// non-shiny. Setting caught_shiny=false never trips the shiny-capability trigger.
+	ClearCollectionCostumeShiny(ctx context.Context, id []int32) *ClearCollectionCostumeShinyBatchResults
+	// Removes the old collection row after its flags were merged onto the target (§5(c)),
+	// so the subsequent DeleteCostume on the old row no longer hits ON DELETE RESTRICT.
+	DeleteCollectionCostumeByCostumeID(ctx context.Context, costumeID int32) error
+	// The ONLY costume hard-delete, and only for a renamed row AFTER its
+	// collection_costumes history has been repointed off it (SCHEMA-COSTUME-01, §5).
+	DeleteCostume(ctx context.Context, id int32) error
+	// Used only on the rare rename path where BOTH the old and the renamed costume
+	// already carry history and a plain repoint would violate UNIQUE(costume_id) (§5(c)).
+	GetCollectionCostumeByCostumeID(ctx context.Context, costumeID int32) (CollectionCostume, error)
 	// * Stub query for 01.2. Epic 06 (variant checklist writes) extends this file.
 	// ! form_id is nullable. IS NOT DISTINCT FROM treats NULL = NULL, matching
 	// ! COALESCE(form_id, 0) semantics baked into the collection_uniq index.
@@ -18,6 +30,12 @@ type Querier interface {
 	// * Stub query for 01.2. Epic 03 (webhook handler) extends this file with
 	// * InsertSpawn (dedupe via encounter_id) and matched-rule updates.
 	GetRecentSpawns(ctx context.Context, arg GetRecentSpawnsParams) ([]SpawnLog, error)
+	// Reconcile driver: the current costume rows (id + key + post-upsert shiny axis)
+	// used to classify renames/disappearances and to resolve repoint targets (§5).
+	ListAllCostumes(ctx context.Context) ([]ListAllCostumesRow, error)
+	// The user-data rows whose costume_id the reconcile may repoint (rename) or whose
+	// caught_shiny it may clear (AC 5). Selects every column of collection_costumes.
+	ListCollectionCostumes(ctx context.Context) ([]CollectionCostume, error)
 	ListEnabledChannelsByCity(ctx context.Context, cityID int32) ([]Channel, error)
 	ListEnabledChannelsByType(ctx context.Context, channelType ChannelType) ([]Channel, error)
 	ListEnabledCities(ctx context.Context) ([]City, error)
@@ -28,6 +46,18 @@ type Querier interface {
 	// 01.2 merge driver: every catalog dex must get its nine GO flags set explicitly
 	// each run (defaulting to false), so a flag removed upstream clears back to false.
 	ListPokemonDexNumbers(ctx context.Context) ([]int32, error)
+	// Rare both-have-history merge: OR the old row's flags onto the target's existing
+	// collection row, clamping caught_shiny to the target's shiny capability so the
+	// trigger never RAISEs. The old collection row is then DELETEd by costume_id.
+	MergeCollectionCostume(ctx context.Context, arg MergeCollectionCostumeParams) error
+	// AC 4 rename migration (common path): move a user's costume history from the old
+	// row onto the renamed row. @target_can_be_shiny clears caught_shiny in the SAME
+	// UPDATE when the target costume cannot be shiny, so the enforce_costume_shiny_capability
+	// trigger never RAISEs while moving history onto a non-shiny costume (Dev Notes §2, §5).
+	RepointCollectionCostume(ctx context.Context, arg RepointCollectionCostumeParams) error
+	// SEED-05 soft-delete: flip a disappeared costume to active=false (never DELETE),
+	// so its collection_costumes history survives the re-seed.
+	SetCostumeActive(ctx context.Context, arg []SetCostumeActiveParams) *SetCostumeActiveBatchResults
 	// ! 01.2 owns ONLY the GO-flag columns. Base columns (name, name_lower, type_*,
 	// ! generation, sprite_*) are owned by 01.1 — they MUST NOT appear here, the mirror
 	// ! of the rule in UpsertPokemon. Every flag is set explicitly each run so a flag
@@ -39,6 +69,18 @@ type Querier interface {
 	// ! (1.1 runs before 1.2) would reset them to DEFAULT false every run, breaking
 	// ! idempotency (Dev Notes §3). On a fresh INSERT they take their schema DEFAULT.
 	UpsertPokemon(ctx context.Context, arg []UpsertPokemonParams) *UpsertPokemonBatchResults
+	// AC 2: UPSERT on (dex_number, costume_name). `active` is forced back to true on a
+	// conflict so a returning costume reactivates. `active` is NOT a snapshot field —
+	// it is owned by the reconcile (SetCostumeActive), so the UPSERT only ever sets it
+	// true, never false. There is NO `available_in_go` column on costumes (Dev Notes §10).
+	UpsertPokemonCostume(ctx context.Context, arg []UpsertPokemonCostumeParams) *UpsertPokemonCostumeBatchResults
+	// * Forms + costumes seed queries (Story 1.3). The seeder owns these tables the
+	// * same way 01.1/01.2 own `pokemon`: forms are pure UPSERT (no delete — epic
+	// * Non-goals), costumes UPSERT then reconcile (soft-delete on disappearance,
+	// * history-preserving rename migration). Generated Go is NEVER edited.
+	// AC 1: UPSERT-only on (dex_number, form_name). Forms have no `active` column and
+	// are never deleted (a form that vanishes upstream is simply left in place).
+	UpsertPokemonForm(ctx context.Context, arg []UpsertPokemonFormParams) *UpsertPokemonFormBatchResults
 }
 
 var _ Querier = (*Queries)(nil)

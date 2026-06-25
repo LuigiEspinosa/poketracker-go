@@ -34,6 +34,11 @@ const (
 	pogoReleasedPath = "/released_pokemon.json"
 	pogoShinyPath    = "/shiny_pokemon.json"
 	pogoShadowPath   = "/shadow_pokemon.json"
+	// §9 corroboration only: pogoapi has clean per-dex lists for Alolan + Galarian,
+	// but NO hisuian/paldea/costume endpoints (Latest-tech notes). These never feed
+	// row data — they only surface drift against the curated forms snapshot.
+	pogoAlolanPath   = "/alolan_pokemon.json"
+	pogoGalarianPath = "/galarian_pokemon.json"
 )
 
 // pogoFetcher pulls the small, dex-id-keyed JSON files pogoapi.net derives from the
@@ -182,4 +187,56 @@ func intSet(xs []int32) map[int32]bool {
 		m[x] = true
 	}
 	return m
+}
+
+// corroborateRegionalForms is the lower-priority SHOULD of Dev Notes §9: a drift
+// signal only. It pulls pogoapi's Alolan + Galarian dex lists and warns when the
+// curated forms snapshot's regional membership diverges from them. It NEVER feeds row
+// data and NEVER fails the seed — any fetch error is logged and that comparison is
+// skipped (the existing merge fixture server, which 404s these endpoints, must stay
+// green). Hisuian and Paldea have no pogoapi endpoint, so they are curated-only.
+func (f *pogoFetcher) corroborateRegionalForms(ctx context.Context, forms []formRow) {
+	curated := func(formName string) map[int32]bool {
+		set := make(map[int32]bool)
+		for _, fr := range forms {
+			if fr.FormName == formName {
+				set[fr.DexNumber] = true
+			}
+		}
+		return set
+	}
+	check := func(formName, endpoint, cacheKey string) {
+		pogoSet, err := f.fetchDexSet(ctx, endpoint, cacheKey)
+		if err != nil {
+			slog.Warn("regional-form corroboration skipped (fetch failed)",
+				"form", formName, "err", err.Error())
+			return
+		}
+		diff := symmetricDiff(curated(formName), pogoSet)
+		if len(diff) > 0 {
+			slog.Warn("regional-form drift vs pogoapi",
+				"form", formName, "divergence", len(diff), "dexes", sortedDexSample(diff, 50))
+		}
+	}
+	check("alolan", pogoAlolanPath, "alolan.json")
+	check("galarian", pogoGalarianPath, "galarian.json")
+	slog.Info("regional-form corroboration complete",
+		"note", "hisuian/paldea are curated-only (no pogoapi endpoint)")
+}
+
+// symmetricDiff returns the dexes present in exactly one of a, b — the drift set
+// between the curated snapshot and a pogoapi regional list.
+func symmetricDiff(a, b map[int32]bool) map[int32]bool {
+	out := make(map[int32]bool)
+	for k := range a {
+		if !b[k] {
+			out[k] = true
+		}
+	}
+	for k := range b {
+		if !a[k] {
+			out[k] = true
+		}
+	}
+	return out
 }

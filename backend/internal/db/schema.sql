@@ -69,6 +69,10 @@ CREATE TABLE pokemon_costumes (
   sprite_url       TEXT,
   shiny_sprite_url TEXT,
   can_be_shiny     BOOLEAN NOT NULL DEFAULT false,
+  -- ! SEED-05: costumes that leave the curated snapshot are soft-deactivated
+  -- ! (active=false), never hard-deleted, so their collection_costumes history
+  -- ! survives a re-seed. A fresh seed sets active=true for every costume.
+  active           BOOLEAN NOT NULL DEFAULT true,
   UNIQUE (dex_number, costume_name)
 );
 

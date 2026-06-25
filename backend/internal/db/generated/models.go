@@ -140,6 +140,7 @@ type PokemonCostume struct {
 	SpriteUrl      pgtype.Text `json:"sprite_url"`
 	ShinySpriteUrl pgtype.Text `json:"shiny_sprite_url"`
 	CanBeShiny     bool        `json:"can_be_shiny"`
+	Active         bool        `json:"active"`
 }
 
 type PokemonForm struct {

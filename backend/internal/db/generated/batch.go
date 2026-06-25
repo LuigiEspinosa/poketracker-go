@@ -17,6 +17,102 @@ var (
 	ErrBatchAlreadyClosed = errors.New("batch already closed")
 )
 
+const clearCollectionCostumeShiny = `-- name: ClearCollectionCostumeShiny :batchexec
+UPDATE collection_costumes SET caught_shiny = false WHERE id = $1
+`
+
+type ClearCollectionCostumeShinyBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+// AC 5 / SCHEMA-03: clear caught_shiny on a collection row whose costume is now
+// non-shiny. Setting caught_shiny=false never trips the shiny-capability trigger.
+func (q *Queries) ClearCollectionCostumeShiny(ctx context.Context, id []int32) *ClearCollectionCostumeShinyBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range id {
+		vals := []interface{}{
+			a,
+		}
+		batch.Queue(clearCollectionCostumeShiny, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &ClearCollectionCostumeShinyBatchResults{br, len(id), false}
+}
+
+func (b *ClearCollectionCostumeShinyBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *ClearCollectionCostumeShinyBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
+const setCostumeActive = `-- name: SetCostumeActive :batchexec
+UPDATE pokemon_costumes SET active = $1 WHERE id = $2
+`
+
+type SetCostumeActiveBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type SetCostumeActiveParams struct {
+	Active bool  `json:"active"`
+	ID     int32 `json:"id"`
+}
+
+// SEED-05 soft-delete: flip a disappeared costume to active=false (never DELETE),
+// so its collection_costumes history survives the re-seed.
+func (q *Queries) SetCostumeActive(ctx context.Context, arg []SetCostumeActiveParams) *SetCostumeActiveBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.Active,
+			a.ID,
+		}
+		batch.Queue(setCostumeActive, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &SetCostumeActiveBatchResults{br, len(arg), false}
+}
+
+func (b *SetCostumeActiveBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *SetCostumeActiveBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
 const updateGoFlags = `-- name: UpdateGoFlags :batchexec
 UPDATE pokemon SET
   available_in_go     = $2,
@@ -170,6 +266,159 @@ func (b *UpsertPokemonBatchResults) Exec(f func(int, error)) {
 }
 
 func (b *UpsertPokemonBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
+const upsertPokemonCostume = `-- name: UpsertPokemonCostume :batchexec
+INSERT INTO pokemon_costumes (
+  dex_number, costume_name, costume_label, event_name, sprite_url, shiny_sprite_url, can_be_shiny, active
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, true
+)
+ON CONFLICT (dex_number, costume_name) DO UPDATE SET
+  costume_label    = EXCLUDED.costume_label,
+  event_name       = EXCLUDED.event_name,
+  sprite_url       = EXCLUDED.sprite_url,
+  shiny_sprite_url = EXCLUDED.shiny_sprite_url,
+  can_be_shiny     = EXCLUDED.can_be_shiny,
+  active           = true
+`
+
+type UpsertPokemonCostumeBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type UpsertPokemonCostumeParams struct {
+	DexNumber      int32       `json:"dex_number"`
+	CostumeName    string      `json:"costume_name"`
+	CostumeLabel   string      `json:"costume_label"`
+	EventName      pgtype.Text `json:"event_name"`
+	SpriteUrl      pgtype.Text `json:"sprite_url"`
+	ShinySpriteUrl pgtype.Text `json:"shiny_sprite_url"`
+	CanBeShiny     bool        `json:"can_be_shiny"`
+}
+
+// AC 2: UPSERT on (dex_number, costume_name). `active` is forced back to true on a
+// conflict so a returning costume reactivates. `active` is NOT a snapshot field —
+// it is owned by the reconcile (SetCostumeActive), so the UPSERT only ever sets it
+// true, never false. There is NO `available_in_go` column on costumes (Dev Notes §10).
+func (q *Queries) UpsertPokemonCostume(ctx context.Context, arg []UpsertPokemonCostumeParams) *UpsertPokemonCostumeBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.DexNumber,
+			a.CostumeName,
+			a.CostumeLabel,
+			a.EventName,
+			a.SpriteUrl,
+			a.ShinySpriteUrl,
+			a.CanBeShiny,
+		}
+		batch.Queue(upsertPokemonCostume, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &UpsertPokemonCostumeBatchResults{br, len(arg), false}
+}
+
+func (b *UpsertPokemonCostumeBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *UpsertPokemonCostumeBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
+const upsertPokemonForm = `-- name: UpsertPokemonForm :batchexec
+
+INSERT INTO pokemon_forms (
+  dex_number, form_name, form_label, sprite_url, shiny_sprite_url, can_be_shiny, can_be_shadow, available_in_go
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8
+)
+ON CONFLICT (dex_number, form_name) DO UPDATE SET
+  form_label       = EXCLUDED.form_label,
+  sprite_url       = EXCLUDED.sprite_url,
+  shiny_sprite_url = EXCLUDED.shiny_sprite_url,
+  can_be_shiny     = EXCLUDED.can_be_shiny,
+  can_be_shadow    = EXCLUDED.can_be_shadow,
+  available_in_go  = EXCLUDED.available_in_go
+`
+
+type UpsertPokemonFormBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type UpsertPokemonFormParams struct {
+	DexNumber      int32       `json:"dex_number"`
+	FormName       string      `json:"form_name"`
+	FormLabel      string      `json:"form_label"`
+	SpriteUrl      pgtype.Text `json:"sprite_url"`
+	ShinySpriteUrl pgtype.Text `json:"shiny_sprite_url"`
+	CanBeShiny     bool        `json:"can_be_shiny"`
+	CanBeShadow    bool        `json:"can_be_shadow"`
+	AvailableInGo  bool        `json:"available_in_go"`
+}
+
+// * Forms + costumes seed queries (Story 1.3). The seeder owns these tables the
+// * same way 01.1/01.2 own `pokemon`: forms are pure UPSERT (no delete — epic
+// * Non-goals), costumes UPSERT then reconcile (soft-delete on disappearance,
+// * history-preserving rename migration). Generated Go is NEVER edited.
+// AC 1: UPSERT-only on (dex_number, form_name). Forms have no `active` column and
+// are never deleted (a form that vanishes upstream is simply left in place).
+func (q *Queries) UpsertPokemonForm(ctx context.Context, arg []UpsertPokemonFormParams) *UpsertPokemonFormBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.DexNumber,
+			a.FormName,
+			a.FormLabel,
+			a.SpriteUrl,
+			a.ShinySpriteUrl,
+			a.CanBeShiny,
+			a.CanBeShadow,
+			a.AvailableInGo,
+		}
+		batch.Queue(upsertPokemonForm, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &UpsertPokemonFormBatchResults{br, len(arg), false}
+}
+
+func (b *UpsertPokemonFormBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *UpsertPokemonFormBatchResults) Close() error {
 	b.closed = true
 	return b.br.Close()
 }

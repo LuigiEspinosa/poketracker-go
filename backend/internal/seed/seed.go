@@ -59,10 +59,27 @@ func Run(ctx context.Context, cfg Config) error {
 		"released", len(goFlags.Released), "shiny", len(goFlags.Shiny), "shadow", len(goFlags.Shadow),
 		"pvp_great", len(goFlags.PvPGreat), "pvp_ultra", len(goFlags.PvPUltra), "pvp_master", len(goFlags.PvPMaster))
 
+	// Curated forms + costumes snapshot (Story 1.3). Loaded once here — alongside the
+	// pogo fetch and BEFORE the dry-run short-circuit so a dry-run can report the
+	// would-seed counts — then injected into the two stages, the way goFlags is
+	// injected into mergeGoFlags. The stages never read the embed (Dev Notes §1).
+	fc, err := loadFormsCostumes()
+	if err != nil {
+		return fmt.Errorf("load forms/costumes snapshot: %w", err)
+	}
+	slog.Info("forms/costumes snapshot loaded", "forms", len(fc.forms), "costumes", len(fc.costumes))
+
+	// §9 drift signal (lower-priority SHOULD): corroborate the curated regional forms
+	// against pogoapi's Alolan/Galarian lists. Best-effort — never feeds row data,
+	// never fails the run.
+	pogo.corroborateRegionalForms(ctx, fc.forms)
+
 	if cfg.DryRun {
 		slog.Info("dry-run: skipping DB writes",
 			"would_upsert_pokemon", len(details),
-			"would_update_go_flags", len(goFlags.Released))
+			"would_update_go_flags", len(goFlags.Released),
+			"would_seed_forms", len(fc.forms),
+			"would_seed_costumes", len(fc.costumes))
 		return nil
 	}
 
@@ -91,6 +108,19 @@ func Run(ctx context.Context, cfg Config) error {
 	// an empty (or stale) catalog.
 	if err := runStage(ctx, pool, "merge_go_flags", func(ctx context.Context, tx pgx.Tx) error {
 		return mergeGoFlags(ctx, tx, goFlags)
+	}); err != nil {
+		return err
+	}
+	// seed_forms then seed_costumes run AFTER upsert_pokemon (they FK into pokemon)
+	// and after merge_go_flags, keeping the catalog→forms→costumes savepoint ordering
+	// SEED-06 asks for (Dev Notes §1).
+	if err := runStage(ctx, pool, "seed_forms", func(ctx context.Context, tx pgx.Tx) error {
+		return seedForms(ctx, tx, fc.forms)
+	}); err != nil {
+		return err
+	}
+	if err := runStage(ctx, pool, "seed_costumes", func(ctx context.Context, tx pgx.Tx) error {
+		return seedCostumes(ctx, tx, fc.costumes)
 	}); err != nil {
 		return err
 	}
