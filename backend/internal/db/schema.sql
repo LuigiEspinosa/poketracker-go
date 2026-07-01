@@ -4,7 +4,12 @@ CREATE TABLE cities (
   slug        TEXT NOT NULL UNIQUE,           -- 'bogota'
   display     TEXT NOT NULL,                  -- 'Bogotá, Colombia'
   enabled     BOOLEAN NOT NULL DEFAULT true,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- * SCHEMA-02: DB backstop for slug format; POST /cities validates at 400 in Epic 5.
+  -- * Tightened 2026-06-30 (code review): '[a-z0-9-]' made '-' a literal class member, so '-',
+  -- * '--', '-bogota', 'bogota-' all passed. Now require alphanumeric start/end (hyphens interior
+  -- * only). Deviation from AC1's literal '^[a-z0-9-]+$' approved in review; 'bogota-2' still passes.
+  CHECK (slug ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$' AND length(slug) BETWEEN 1 AND 32)
 );
 
 -- ---- Channels - DB-driven, per-city ----
@@ -56,6 +61,9 @@ CREATE TABLE pokemon_forms (
   can_be_shiny     BOOLEAN NOT NULL DEFAULT false,
   can_be_shadow    BOOLEAN NOT NULL DEFAULT false,
   available_in_go  BOOLEAN NOT NULL DEFAULT false,
+  -- * SCHEMA-04: keeps the COALESCE(form_id, 0) sentinel in collection_uniq collision-proof
+  -- * (SERIAL starts at 1; only an OVERRIDING SYSTEM VALUE id=0 could break it).
+  CHECK (id > 0),
   UNIQUE (dex_number, form_name)
 );
 
@@ -141,7 +149,7 @@ CREATE TRIGGER collection_costumes_shiny_check
 CREATE TABLE watchlist (
   id                         SERIAL PRIMARY KEY,
   dex_number                 INTEGER NOT NULL REFERENCES pokemon(dex_number) ON DELETE CASCADE,
-  form_id                    INTEGER REFERENCES pokemon_forms(id) ON DELETE CASCADE,
+  form_id                    INTEGER REFERENCES pokemon_forms(id) ON DELETE RESTRICT,  -- ! SCHEMA-05: never silently drop form-scoped rules; a form delete surfaces as 23503 (409 in REST), resolved manually. seed_forms is UPSERT-only, so inert today.
   city_id                    INTEGER REFERENCES cities(id) ON DELETE CASCADE,  -- * NULL = city-agnostic
   label                      TEXT NOT NULL,
   channel_types              channel_type[] NOT NULL DEFAULT '{general}',
@@ -167,7 +175,14 @@ CREATE TABLE watchlist (
   CHECK (min_iv_pct          IS NULL OR (min_iv_pct >= 0 AND min_iv_pct <= 100)),
   CHECK (max_pvp_great_rank  IS NULL OR max_pvp_great_rank  >= 1),
   CHECK (max_pvp_ultra_rank  IS NULL OR max_pvp_ultra_rank  >= 1),
-  CHECK (max_pvp_master_rank IS NULL OR max_pvp_master_rank >= 1)
+  CHECK (max_pvp_master_rank IS NULL OR max_pvp_master_rank >= 1),
+  CHECK (cardinality(channel_types) >= 1),                                   -- * SCHEMA-08: reject silently-inert empty-array rules
+  CHECK (exact_atk IS NULL OR exact_atk BETWEEN 0 AND 15),                   -- * SCHEMA-09
+  CHECK (exact_def IS NULL OR exact_def BETWEEN 0 AND 15),                   -- * SCHEMA-09
+  CHECK (exact_sta IS NULL OR exact_sta BETWEEN 0 AND 15),                   -- * SCHEMA-09
+  CHECK (min_cp    IS NULL OR min_cp > 0),                                   -- * SCHEMA-10
+  CHECK (min_level IS NULL OR min_level BETWEEN 1 AND 50),                   -- * SCHEMA-10
+  CHECK (pushover_priority IN (-2, 0, 1, 2))                                 -- * SCHEMA-10: Pushover -1 excluded per PRD lock
 );
 
 -- * SCHEMA-04: matcher runs per spawn; partial index keeps it O(log N).
@@ -198,10 +213,16 @@ CREATE TABLE spawn_log (
   discord_message_url  TEXT,
   matched_watchlist_id INTEGER REFERENCES watchlist(id) ON DELETE SET NULL,
   notified             BOOLEAN NOT NULL DEFAULT false,
-  received_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  received_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- * SCHEMA-11: reject a parser bug's out-of-range IV; NULL (IV-less spawn) allowed.
+  CHECK (iv_pct IS NULL OR (iv_pct >= 0 AND iv_pct <= 100))
 );
 
 CREATE INDEX spawn_log_recent       ON spawn_log(received_at DESC);
 CREATE INDEX spawn_log_city_recent  ON spawn_log(city_id, received_at DESC);
+-- * SCHEMA-07: dedupe real Discord messages; partial so many URL-less (NULL) spawns coexist.
+-- * Epic 4 (4-3) targets this with INSERT ... ON CONFLICT (discord_message_url) DO NOTHING.
+CREATE UNIQUE INDEX spawn_log_discord_message_url
+  ON spawn_log(discord_message_url) WHERE discord_message_url IS NOT NULL;
 CREATE INDEX idx_collection_missing_shiny ON collection(dex_number) WHERE caught_shiny = false;
 CREATE INDEX idx_collection_missing_hundo ON collection(dex_number) WHERE caught_hundo = false;
