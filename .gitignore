@@ -12,6 +12,15 @@
 coverage.txt
 coverage.html
 
+# Python bytecode / caches (bot/)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Python virtualenvs (bot/.venv)
+.venv/
+venv/
+
 # Env files
 .env
 .env.local
