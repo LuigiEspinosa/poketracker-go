@@ -27,6 +27,25 @@ _SHORTCODE_RE = re.compile(r":([a-z0-9_\-]+):")
 # drifted-case variant from a community bot update still registers.
 _STRUCTURED_MARKER_RE = re.compile(r":(?:iv|cp):", re.IGNORECASE)
 
+# Stat/variant extraction, story 02.2. Case-insensitive on the field markers to
+# match _STRUCTURED_MARKER_RE above: a known species carrying a drifted-case
+# :IV: resolves as a spawn, so its IV must extract too (PARSE-03).
+_IV_RE = re.compile(r":Iv:\s*([\d.]+)\s*\((\d+)/(\d+)/(\d+)\)", re.IGNORECASE)
+_CP_RE = re.compile(r":Cp:\s*(\d+)", re.IGNORECASE)
+_LV_RE = re.compile(r":Lv:\s*(\d+)", re.IGNORECASE)
+# Size labels are captured raw then lower-cased at the one normalisation point,
+# so the emitted value is always xxs/xs/xl/xxl. Missing size stays None, never a
+# normal sentinel (PARSE-14).
+_SIZE_RE = re.compile(r":(XXS|XS|XL|XXL):", re.IGNORECASE)
+_SHINY_RE = re.compile(r":shiny:", re.IGNORECASE)
+_SHADOW_RE = re.compile(r":shadow:", re.IGNORECASE)
+# Weather has two shapes from the community bot: a :<weather>_boosted: shortcode
+# or the bare uppercase word BOOSTED. No IGNORECASE flag - matching the literal
+# lowercase word boosted in prose would misfire, so BOOSTED stays upper-only
+# (PARSE-10). The bare word is \b-anchored so it flips only on the standalone
+# token, never as a substring of a larger uppercase word (e.g. UNBOOSTED).
+_WEATHER_RE = re.compile(r":(?:cloudy|rainy|sunny|windy|foggy|snowy)_boosted:|\bBOOSTED\b")
+
 # Stands in for the species on a structured message we cannot identify, so a
 # newly released Pokemon is not a multi-day notification blackout. Epic 3
 # routes these via watchlist.fallback_notify_on_unknown.
@@ -91,6 +110,56 @@ def _resolve_species(content: str, pokemon_map: dict[str, int]) -> dict[int, str
             continue
         resolved.setdefault(dex_number, key)
     return resolved
+
+
+def _safe_float(raw: str) -> float | None:
+    """float() the captured IV percent, or None if the token will not parse.
+
+    _IV_RE's [\\d.]+ can capture a malformed run (a lone dot, or 1.2.3) that
+    still satisfies the surrounding parens, so the conversion is guarded: a
+    garbled percentage becomes None instead of raising through parse_message.
+    """
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _extract_stats(content: str) -> dict:
+    """Pull the ten 02.2-owned fields off a resolved-species message body.
+
+    A pure function of content: it reads no catalog, no context param and no
+    seed flag (is_shadow comes from the message, never pokemon.can_be_shadow).
+
+    Independence is the whole point - a real spawn can be shiny AND shadow AND
+    weather-boosted AND XXL at once, so each of the four variant signals (shiny,
+    shadow, weather, size) is its own unconditional pass with no elif or early
+    return chaining one to another (PARSE-04, PARSE-14).
+
+    Nundo is a value, not a miss: the IV fields guard on the match object, never
+    on the number, so :Iv: 0.00 (0/0/0) survives as 0.0/0/0/0 rather than being
+    swallowed by a truthiness test (PARSE-05). A body with no :Iv: line yields
+    four None IV fields and raises nothing (PARSE-03). A matched-but-unparseable
+    percentage (a drifted format like 1.2.3) yields iv_pct None rather than a
+    ValueError propagating out of parse_message - the parser never crashes on a
+    message it otherwise recognised.
+    """
+    iv = _IV_RE.search(content)
+    cp = _CP_RE.search(content)
+    lv = _LV_RE.search(content)
+    size = _SIZE_RE.search(content)
+    return {
+        "iv_pct": _safe_float(iv.group(1)) if iv else None,
+        "iv_atk": int(iv.group(2)) if iv else None,
+        "iv_def": int(iv.group(3)) if iv else None,
+        "iv_sta": int(iv.group(4)) if iv else None,
+        "cp": int(cp.group(1)) if cp else None,
+        "level": int(lv.group(1)) if lv else None,
+        "is_shiny": _SHINY_RE.search(content) is not None,
+        "is_shadow": _SHADOW_RE.search(content) is not None,
+        "weather_boosted": _WEATHER_RE.search(content) is not None,
+        "size_label": size.group(1).lower() if size else None,
+    }
 
 
 def parse_message(
@@ -167,9 +236,14 @@ def parse_message(
         )
 
     dex_number, pokemon_name = next(iter(resolved.items()))
+    # Extraction runs on the resolved-species return alone. The <unknown> return
+    # above and both None returns keep every 02.2 field at its default: an
+    # unidentifiable species has no consumer for IV, and spawn_log.dex_number is
+    # NOT NULL so it cannot even persist (Dev Notes 2).
     return ParsedSpawn(
         pokemon_name=pokemon_name,
         dex_number=dex_number,
+        **_extract_stats(content),
         received_at=received_at,
         discord_channel=discord_channel,
         discord_message_url=discord_message_url,

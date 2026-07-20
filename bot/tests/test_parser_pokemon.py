@@ -53,20 +53,12 @@ def test_a_single_shortcode_resolves_species(caplog):
 
 
 def test_a_owned_by_later_stories_stays_at_defaults():
-    # The body carries every marker 02.2 and 02.3 will later extract. This
-    # story resolves species only, so those fields must still be untouched.
+    # The body carries markers 02.3 will later extract. 02.2 now fills the IV/CP/
+    # level/variant fields (positive coverage lives in test_parser_iv.py), so
+    # this test pins only 02.2's scope ceiling: it did NOT reach into the pvp/
+    # despawn fields 02.3 owns, which must still be at their defaults.
     spawn = parse_message(GASTLY_SPAWN, POKEMON_MAP)
 
-    assert spawn.iv_pct is None
-    assert spawn.iv_atk is None
-    assert spawn.iv_def is None
-    assert spawn.iv_sta is None
-    assert spawn.cp is None
-    assert spawn.level is None
-    assert spawn.is_shiny is False
-    assert spawn.is_shadow is False
-    assert spawn.weather_boosted is False
-    assert spawn.size_label is None
     assert spawn.pvp_great_rank is None
     assert spawn.pvp_ultra_rank is None
     assert spawn.pvp_master_rank is None
