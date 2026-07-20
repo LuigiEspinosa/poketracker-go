@@ -52,17 +52,17 @@ def test_a_single_shortcode_resolves_species(caplog):
     assert warnings_in(caplog) == []
 
 
-def test_a_owned_by_later_stories_stays_at_defaults():
-    # The body carries markers 02.3 will later extract. 02.2 now fills the IV/CP/
-    # level/variant fields (positive coverage lives in test_parser_iv.py), so
-    # this test pins only 02.2's scope ceiling: it did NOT reach into the pvp/
-    # despawn fields 02.3 owns, which must still be at their defaults.
+def test_a_no_pvp_line_body_keeps_ranks_none():
+    # GASTLY_SPAWN carries a Despawns line but NO :gl:/:ul:/:ml: line. 02.3 now
+    # populates despawn_time off that line (positive coverage lives in
+    # test_parser_despawn.py with a pinned received_at, so it is not asserted
+    # here), but with no PvP line the three ranks must still stay None - the last
+    # scope invariant left after 02.3 fills despawn.
     spawn = parse_message(GASTLY_SPAWN, POKEMON_MAP)
 
     assert spawn.pvp_great_rank is None
     assert spawn.pvp_ultra_rank is None
     assert spawn.pvp_master_rank is None
-    assert spawn.despawn_time is None
 
 
 # --- (b) zero shortcodes, plain text -----------------------------------

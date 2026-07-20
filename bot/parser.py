@@ -10,8 +10,9 @@ value object out. The caller (02.5) walks the embed and supplies the context.
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 log = logging.getLogger("bot.parser")
@@ -45,6 +46,27 @@ _SHADOW_RE = re.compile(r":shadow:", re.IGNORECASE)
 # (PARSE-10). The bare word is \b-anchored so it flips only on the standalone
 # token, never as a substring of a larger uppercase word (e.g. UNBOOSTED).
 _WEATHER_RE = re.compile(r":(?:cloudy|rainy|sunny|windy|foggy|snowy)_boosted:|\bBOOSTED\b")
+
+# PvP league ranks, story 02.3. Case-insensitive on the marker to match the
+# 2.1/2.2 rule (_STRUCTURED_MARKER_RE, _IV_RE et al): a drifted-case :GL: from a
+# community bot update still extracts. The digit-only group stops at the first
+# non-digit, so :gl: 1 (CP 1500) captures 1 and leaves the parenthetical alone
+# (PARSE-15).
+_PVP_GL_RE = re.compile(r":gl:\s*(\d+)", re.IGNORECASE)
+_PVP_UL_RE = re.compile(r":ul:\s*(\d+)", re.IGNORECASE)
+_PVP_ML_RE = re.compile(r":ml:\s*(\d+)", re.IGNORECASE)
+# Rank 1 is best. Zero is illegal-but-possible from a buggy upstream and is
+# ambiguous (best-ever vs no-data), so it is treated as absent. 4096 is the
+# real-world ceiling; anything larger is drift and stored as None (PARSE-09).
+PVP_RANK_MIN = 1
+PVP_RANK_MAX = 4096
+
+# Despawn, story 02.3. Both forms are anchored to the Despawns keyword so a
+# stray parenthetical (an IV 15/15/15 or a gl (CP 1500)) can never fabricate a
+# despawn (PARSE-15, AC 4). The minutes form matches 分 and 分後; the absolute
+# form is an HH:MM:SS parenthetical on the same line.
+_DESPAWN_MIN_RE = re.compile(r"Despawns\s+(\d+)\s*分")
+_DESPAWN_HMS_RE = re.compile(r"Despawns[^\n(]*\((\d{1,2}):(\d{2}):(\d{2})\)")
 
 # Stands in for the species on a structured message we cannot identify, so a
 # newly released Pokemon is not a multi-day notification blackout. Epic 3
@@ -162,6 +184,89 @@ def _extract_stats(content: str) -> dict:
     }
 
 
+def _gated_rank(match: re.Match | None) -> int | None:
+    """A matched PvP rank, kept only when in [PVP_RANK_MIN, PVP_RANK_MAX].
+
+    Guard on the match for presence, then range-gate the value (PARSE-09): a
+    missing marker, a zero, or an out-of-range number all become None. Storing a
+    spurious 0 would make Epic 3's 0 <= max_rank test fire a false league
+    notification, so the gate is a data-quality guard, not an overflow guard.
+    """
+    if match is None:
+        return None
+    rank = int(match.group(1))
+    if PVP_RANK_MIN <= rank <= PVP_RANK_MAX:
+        return rank
+    return None
+
+
+def _extract_pvp(content: str) -> dict:
+    """Pull the three 02.3-owned PvP league ranks off a resolved-species body.
+
+    A pure function of content. Each league is an independent search, so a
+    missing marker yields None for that league alone and never disturbs the
+    others (PARSE-15). The digit-only capture keeps a trailing (CP 1500)
+    parenthetical from leaking into the rank.
+    """
+    return {
+        "pvp_great_rank": _gated_rank(_PVP_GL_RE.search(content)),
+        "pvp_ultra_rank": _gated_rank(_PVP_UL_RE.search(content)),
+        "pvp_master_rank": _gated_rank(_PVP_ML_RE.search(content)),
+    }
+
+
+def _compute_despawn_time(content: str, received_at: datetime) -> Optional[datetime]:
+    """Compute a timezone-aware despawn instant off the Despawns line.
+
+    Minutes form wins: Despawns NN分後 is a relative duration, TZ-free and exact,
+    despawn = received_at + NN minutes. It clamps an already-passed 0分後 spawn to
+    received_at for free - a non-negative timedelta on a known instant can never
+    land in the past - which is the only form that expresses PARSE-07 correctly.
+
+    Absolute HH:MM:SS is the fallback, used only when no 分 token is present. The
+    wall-clock is built on received_at's date in received_at's own tzinfo (the
+    parser has no per-city timezone, ADR-005); if it lands before received_at it
+    rolls one day forward (midnight rollover, PARSE-08), with a defensive clamp
+    behind that. An out-of-range HH/MM/SS (a garbled 25:00:00) yields None rather
+    than a ValueError out of parse_message; no Despawns line at all yields None
+    (PARSE-16). The result inherits received_at's tzinfo, so it is tz-aware
+    whenever non-None.
+
+    Both numeric paths are magnitude-safe: an absurd upstream minutes count
+    (Despawns 999999999999999分後) overflows timedelta, and that OverflowError is
+    caught and returned as None rather than raised through parse_message - the
+    minutes path gets the same never-crash treatment the HMS range guard gives
+    the absolute path.
+    """
+    minutes = _DESPAWN_MIN_RE.search(content)
+    if minutes is not None:
+        try:
+            return received_at + timedelta(minutes=int(minutes.group(1)))
+        except OverflowError:
+            return None
+
+    hms = _DESPAWN_HMS_RE.search(content)
+    if hms is None:
+        return None
+
+    hour, minute, second = int(hms.group(1)), int(hms.group(2)), int(hms.group(3))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+
+    # Strip received_at's sub-second component before building and comparing the
+    # wall-clock: the absolute form has second resolution, so comparing a
+    # second-truncated despawn against a received_at that still carries
+    # microseconds (datetime.now(utc) always does) would roll a spawn despawning
+    # this very second a full day forward.
+    base = received_at.replace(microsecond=0)
+    despawn = base.replace(hour=hour, minute=minute, second=second)
+    if despawn < base:
+        despawn += timedelta(days=1)
+    if despawn < base:
+        despawn = base
+    return despawn
+
+
 def parse_message(
     content: str,
     pokemon_map: dict[str, int],
@@ -196,6 +301,12 @@ def parse_message(
 
     if received_at is None:
         received_at = datetime.now(timezone.utc)
+
+    # Normalise once so every downstream regex - species, 02.2 stats, PvP,
+    # despawn - reads full-width digits as ASCII (PARSE-06). A no-op on ASCII, so
+    # 02.1/02.2 fixtures are unaffected; 02.3 fixture (e) proves it belongs here
+    # (both 2.1 and 2.2 explicitly reserved unicodedata for this story).
+    content = unicodedata.normalize("NFKC", content)
 
     resolved = _resolve_species(content, pokemon_map)
 
@@ -237,13 +348,15 @@ def parse_message(
 
     dex_number, pokemon_name = next(iter(resolved.items()))
     # Extraction runs on the resolved-species return alone. The <unknown> return
-    # above and both None returns keep every 02.2 field at its default: an
-    # unidentifiable species has no consumer for IV, and spawn_log.dex_number is
-    # NOT NULL so it cannot even persist (Dev Notes 2).
+    # above and both None returns keep every 02.2 and 02.3 field at its default:
+    # an unidentifiable species has no consumer for IV/PvP/despawn, and
+    # spawn_log.dex_number is NOT NULL so it cannot even persist (Dev Notes 2).
     return ParsedSpawn(
         pokemon_name=pokemon_name,
         dex_number=dex_number,
         **_extract_stats(content),
+        **_extract_pvp(content),
+        despawn_time=_compute_despawn_time(content, received_at),
         received_at=received_at,
         discord_channel=discord_channel,
         discord_message_url=discord_message_url,

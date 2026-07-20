@@ -198,11 +198,12 @@ def test_i_full_body_extracts_02_2_and_leaves_02_3_default(caplog):
     assert spawn.level == 35
     assert spawn.is_shiny is True
     assert spawn.weather_boosted is True
-    # 02.3 fields still at their defaults (scope ceiling).
+    # GASTLY_SPAWN has no PvP line, so the three ranks stay None (02.3 populates
+    # despawn_time off the Despawns line; that positive coverage lives in
+    # test_parser_despawn.py, so it is not asserted here).
     assert spawn.pvp_great_rank is None
     assert spawn.pvp_ultra_rank is None
     assert spawn.pvp_master_rank is None
-    assert spawn.despawn_time is None
     # Extraction is silent (AC 8).
     assert warnings_in(caplog) == []
 
