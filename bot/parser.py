@@ -1,16 +1,21 @@
 """Parse community spawn messages into the ParsedSpawn contract.
 
 Story 2.1 owns the contract and species resolution; 02.2 (IV/CP/variant flags),
-02.3 (PvP/despawn) and 02.4 (form/costume ids + base fall-through) fill it in.
-The contract is complete at 22 fields - later epics read it, none extend it.
+02.3 (PvP/despawn) and 02.4 (form/costume ids + base fall-through) fill it in;
+02.5 adds embed text extraction and the parser-drought alarm. The contract is
+complete at 22 fields - later epics read it, none extend it.
 
 Pure by design: no network, no DB, no file I/O, no discord.py import. Text in,
-value object out. The caller (02.5) walks the embed and supplies the context.
+value object out. The caller supplies message.embeds and the context;
+extract_message_text walks the embeds here, by duck typing (getattr only), so
+the walk lives at the single parse call site without the module ever importing
+discord.py (02.5, superseding the 02.1 note that put the walk in the caller).
 """
 
 import logging
 import re
 import unicodedata
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -80,6 +85,27 @@ _DESPAWN_HMS_RE = re.compile(r"Despawns[^\n(]*\((\d{1,2}):(\d{2}):(\d{2})\)")
 # newly released Pokemon is not a multi-day notification blackout. Epic 3
 # routes these via watchlist.fallback_notify_on_unknown.
 UNKNOWN_POKEMON_NAME = "<unknown>"
+
+# Parser-drought alarm, story 02.5 (PARSE-02, ADR-012 failure mode 3). The one
+# failure nobody can write a fixture for in advance is total format drift: every
+# message stops parsing at once and the operator notices three quiet days later.
+# These are deliberately code constants rather than env vars in v1 - tuning them
+# is a redeploy, which is the honest trade for one fewer knob (docs/context/
+# env-vars.md). The epic's threshold supersedes PARSE-02's messages_seen > 0:
+# compared with a strict >, so the 11th unparsed message in the window is the
+# first that can alarm and exactly ten cannot.
+DROUGHT_WINDOW_SECONDS = 3600   # one-hour rolling window
+DROUGHT_MIN_MESSAGES = 10       # strict >: the 11th unparsed message can alarm
+# 02.5 review addition. Message count alone does not describe a drought: eleven
+# messages arriving inside eleven milliseconds satisfied the count and fired an
+# alarm reading "no messages parsed in the drought window", which then burned
+# the once-per-episode latch so a REAL drift minutes later stayed silent. A
+# cold-start burst - a multi-part mod announcement, a raid flurry, a backlog
+# replay - is exactly that shape. The window must therefore have actually spanned
+# time before the count means anything. Ten minutes is a guess in the same way
+# DROUGHT_MIN_MESSAGES is, and is expected to need tuning after first production
+# contact (docs/context/env-vars.md).
+DROUGHT_MIN_ELAPSED_SECONDS = 600
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -379,12 +405,140 @@ def _compute_despawn_time(content: str, received_at: datetime) -> Optional[datet
     return despawn
 
 
+# 02.5 review addition. str.strip() removes only characters where isspace() is
+# true, so a content of U+200B ZERO WIDTH SPACE - or U+FEFF, U+2060, U+00AD -
+# read as non-empty, won outright, and the embed was never walked: a silent
+# blackout on exactly the channels the embed walk exists to unblock. Discord
+# users and bots emit these deliberately to force a visually empty message, and
+# U+00A0 already fell through because Python does treat it as whitespace, so the
+# old behaviour was not even self-consistent. NFKC would fold some of them but
+# it runs well after the content-wins decision.
+# Spelled with named escapes so the source stays pure ASCII - a literal
+# zero-width character here would be invisible in every editor and diff.
+_INVISIBLE_BLANKS = (
+    "\N{ZERO WIDTH SPACE}"
+    "\N{ZERO WIDTH NON-JOINER}"
+    "\N{ZERO WIDTH JOINER}"
+    "\N{WORD JOINER}"
+    "\N{ZERO WIDTH NO-BREAK SPACE}"
+    "\N{SOFT HYPHEN}"
+)
+_BLANK_CONTENT_RE = re.compile(f"^[\\s{_INVISIBLE_BLANKS}]*$")
+
+
+def extract_message_text(content: str | None, embeds=None) -> str:
+    """Return the message body to parse: content when it has any, else the embeds.
+
+    Some community channels post the spawn as an embed with an empty content
+    string; without this walk those channels are a silent blackout (BOT-12).
+    Content wins outright - embeds are a FALLBACK, not a supplement - so a
+    hybrid message carrying both loses the embed. That is faithful to BOT-12
+    (if content is empty). Note the reason originally recorded here - that
+    concatenating would count one species twice and mint a false ambiguity -
+    was WRONG, and test_e_same_species_in_title_and_description_is_one_species
+    disproves it: resolution is dex-keyed, so a repeat collapses. The honest
+    reason is that the fallback shape is what AC 1 specifies and there are zero
+    real captured messages to justify changing it (deferred-work, 02.5 review).
+    Blank content counts as empty, and blank means whitespace OR the zero-width
+    and format characters Discord uses to force a visually empty message
+    (_BLANK_CONTENT_RE) - str.strip() alone missed those and blacked out the
+    embed.
+
+    Per embed the walk reads title, description, each field as name + a single
+    space + value, footer.text, then author.name, and joins the parts with a
+    newline. The single space inside a field is load-bearing: an embed encodes a
+    rank as name=:gl: with value=1, and the PvP/stat regexes are queued for a
+    \\s* -> [ \\t]* tightening in a future hardening pass (deferred-work, 2.3).
+    A newline join would parse today and break the day that pass lands.
+
+    This is a deliberate SUPERSET of the epic's description + field values. Real
+    embed spawns put the species shortcode in the title or a field name, which
+    the epic's two-item list would drop - losing the one token the whole parse
+    depends on. The superset is safe because every extractor is an independent
+    field-by-field regex (the PARSE-02 design), so extra text contributes
+    nothing unless it carries a marker. It does widen the ambiguity surface: a
+    footer like powered by :pikachu:bot can contribute a second species and drop
+    the message. Recorded rather than solved - no real captures exist to size a
+    deny-list against (Dev Notes 4).
+
+    Duck-typed on purpose: every read is getattr(obj, name, None), so a real
+    discord.Embed and a hand-built test double behave identically and this
+    module still imports no discord.py. Two facts about discord.py 2.x this
+    relies on: Embed.Empty was removed in favour of None, and EmbedProxy
+    __getattr__ returns None for any missing attribute, so embed.footer.text is
+    None on a footerless embed rather than an AttributeError. Epic 4 passes
+    Embed OBJECTS, not raw payload dicts - getattr on a dict returns the
+    default, so a dict would silently yield nothing.
+
+    Every part is rendered through an f-string rather than appended raw. Embed
+    __init__ stringifies only title, description and url; _footer, _author and
+    _fields are assigned straight from the gateway payload and Embed.fields
+    wraps them unchanged, so a non-str in any of those positions used to raise
+    TypeError: sequence item N: expected str instance out of the join - and only
+    ever on the embed-only path, i.e. the channels this walk exists to unblock.
+
+    Callers should pass a list; a single embed is accepted and wrapped, because
+    raising for it would defeat the same contract.
+
+    Returns "" (never None) when there is nothing to read, so the caller's falsy
+    guard is unchanged.
+    """
+    if content and not _BLANK_CONTENT_RE.match(content):
+        return content
+
+    # A single embed passed where a list was meant used to raise TypeError:
+    # 'Embed' object is not iterable, out through on_message. __iter__ is read
+    # with getattr like everything else here, so no isinstance and no import.
+    if embeds is not None and getattr(embeds, "__iter__", None) is None:
+        embeds = (embeds,)
+
+    parts: list[str] = []
+    for item in embeds or ():
+        for attribute in ("title", "description"):
+            value = getattr(item, attribute, None)
+            if value:
+                parts.append(f"{value}")
+        for field in getattr(item, "fields", None) or ():
+            pair = [
+                f"{piece}"
+                for piece in (getattr(field, "name", None), getattr(field, "value", None))
+                if piece
+            ]
+            if pair:
+                parts.append(" ".join(pair))
+        footer_text = getattr(getattr(item, "footer", None), "text", None)
+        if footer_text:
+            parts.append(f"{footer_text}")
+        author_name = getattr(getattr(item, "author", None), "name", None)
+        if author_name:
+            parts.append(f"{author_name}")
+    return "\n".join(parts)
+
+
+def _embed_list(content: str | None, embeds) -> tuple:
+    """The embeds parse_message will actually read, as a concrete tuple.
+
+    Empty whenever content wins, because then the embeds are never walked and
+    per-embed parsing would be answering a question nobody asked. Mirrors
+    extract_message_text's own blank-content rule and its single-embed wrap, so
+    the two cannot drift apart.
+    """
+    if content and not _BLANK_CONTENT_RE.match(content):
+        return ()
+    if embeds is None:
+        return ()
+    if getattr(embeds, "__iter__", None) is None:
+        return (embeds,)
+    return tuple(embeds)
+
+
 def parse_message(
     content: str,
     pokemon_map: dict[str, int],
     *,
     form_map: dict[str, int] | None = None,
     costume_map: dict[str, int] | None = None,
+    embeds=None,
     received_at: datetime | None = None,
     discord_channel: str | None = None,
     discord_message_url: str | None = None,
@@ -421,15 +575,35 @@ def parse_message(
     so form spawns resolve to the base species via suffix-strip fall-through and
     the composed key above is a convention to be validated against real messages
     before a v2 seed relies on it, not observed fact.
+
+    embeds is the caller's message.embeds (02.5). It is a fallback, not a
+    supplement: it is read only when content is empty or whitespace-only. See
+    extract_message_text, which is public so that 04.3 can reuse it directly
+    when re-parsing an edited message. Passing it here rather than leaving the
+    walk to the caller is deliberate - channels.md documents dispatch as ONE
+    parse call, so a caller-side walk could be forgotten on on_message and again
+    on on_message_edit, and the failure would be silent (BOT-12 again).
+
+    DM-rejection contract (PARSE-18, owned by 04.1 dispatch step 1). The bot
+    rejects any message whose message.guild is None BEFORE the parser is
+    reached, so a direct message never becomes a spawn and never reaches the
+    watchlist. The parser is handed text and can never observe message.guild, so
+    this is a contract it relies on rather than a check it makes - and it is why
+    discord_message_url may be trusted to be a well-formed guild message link.
     """
-    if not content or not pokemon_map:
-        # No text to read, or a catalog that never loaded. 02.5 walks the embed,
-        # where the description, field values and footer text are all optional
-        # and can arrive as None. An empty catalog is a bot fault rather than an
-        # unknown species: nothing can be identified without it, so the escape
-        # hatch below would label every real spawn unknown and invert itself
-        # into the alert storm it exists to avoid. Sustained breakage is caught
-        # by the hourly no-parse alarm in ADR-012, not by a warn per message.
+    text = extract_message_text(content, embeds)
+    # Captured before content is rebound to the normalised body below.
+    walked_embeds = _embed_list(content, embeds)
+
+    if not text or not pokemon_map:
+        # No text to read, or a catalog that never loaded. Nothing to read
+        # covers an empty content with no embeds, and an embed whose
+        # description, field values, footer and author are all absent or None.
+        # An empty catalog is a bot fault rather than an unknown species:
+        # nothing can be identified without it, so the escape hatch below would
+        # label every real spawn unknown and invert itself into the alert storm
+        # it exists to avoid. Sustained breakage is caught by the hourly
+        # no-parse alarm below (ParserDroughtTracker), not by a warn per message.
         return None
 
     form_map = form_map or {}
@@ -442,9 +616,32 @@ def parse_message(
     # despawn - reads full-width digits as ASCII (PARSE-06). A no-op on ASCII, so
     # 02.1/02.2 fixtures are unaffected; 02.3 fixture (e) proves it belongs here
     # (both 2.1 and 2.2 explicitly reserved unicodedata for this story).
-    content = unicodedata.normalize("NFKC", content)
+    content = unicodedata.normalize("NFKC", text)
 
     resolved, fell_through = _resolve_species(content, pokemon_map)
+
+    # 02.5 review: the walk joins every embed into ONE body with newlines, and
+    # every extractor regex uses \s* / \s+, which cross a newline - so a marker
+    # in one embed pairs with a value in another, unrelated one. Measured: a
+    # :Cp: alone in embed 1 took 9999 from embed 2, and an :Iv: in embed 1 took
+    # its digits from embed 2 to fabricate a 100% hundo.
+    #
+    # The narrow fix: when exactly ONE embed names a species, that embed is
+    # unambiguously the spawn and the rest of the joined body can only dilute it,
+    # so parse that embed alone. Anything else - no embed resolving, or SEVERAL
+    # resolving - falls through to the joined body untouched, because picking one
+    # of several would be guessing which embed is the spawn, and this parser
+    # never guesses a species (see the multi-species guard below). Content-only
+    # and single-embed messages are unaffected either way.
+    candidates = []
+    for item in walked_embeds:
+        body = unicodedata.normalize("NFKC", extract_message_text("", (item,)))
+        found, fell = _resolve_species(body, pokemon_map)
+        if len(found) == 1:
+            candidates.append((body, found, fell))
+
+    if len(candidates) == 1 and len(walked_embeds) > 1:
+        content, resolved, fell_through = candidates[0]
 
     if len(resolved) > 1:
         # Never guess. A wrong species in spawn_log means a notification for
@@ -550,3 +747,158 @@ def parse_message(
         discord_message_url=discord_message_url,
         city=city,
     )
+
+
+class ParserDroughtTracker:
+    """Raise one alarm when the parser stops parsing everything (PARSE-02).
+
+    Total format drift is the one failure mode no fixture can anticipate: the
+    community bot changes its layout, every regex misses at once, and the
+    operator finds out days later by noticing the silence. Per-message logging
+    cannot catch it - a non-spawn message legitimately parses to None - so the
+    signal has to be a rolling-window one: messages arrived, none of them
+    parsed.
+
+    Per bot session, not per message. parse_message deliberately does NOT drive
+    this; it is pure and per-message, while this is session state that Epic 4's
+    on_message owns (one tracker on the client, record() called with the result
+    of each parse). Wiring it into parse_message would give every caller - and
+    every test - an implicit shared counter.
+
+    The clock is injected exactly the way received_at is, so the window logic is
+    testable without sleeping.
+
+    Clock robustness, corrected at 02.5 review - the original note here claimed a
+    backwards NTP correction was harmless, and measurement showed it was not:
+
+    - Out-of-order timestamps are clamped to the newest already seen, so _seen
+      stays ordered and the head-only eviction loop stays valid. Before this, one
+      skewed entry parked at the head and blocked eviction of everything expired
+      behind it: an alarm fired on a single failed parse that followed nine
+      SUCCESSFUL ones.
+    - _last_parsed_at moves forward only, so a late-arriving backwards timestamp
+      cannot discard the knowledge that a parse succeeded more recently.
+    - Naive datetimes are given UTC rather than compared against an aware one,
+      which used to raise TypeError out through on_message.
+
+    One clock hazard is NOT solved and is deliberately left recorded rather than
+    papered over: a successful parse carrying a timestamp far in the FUTURE
+    suppresses the alarm until real time passes it by a whole window, because
+    cutoff and _last_parsed_at advance together. Only a monotonic clock source
+    fixes that, and the injected-datetime API is what makes AC 4's window logic
+    testable. See deferred-work.md, 02.5 review.
+    """
+
+    def __init__(self) -> None:
+        # Timestamps only, and bounded. The decision only ever asks whether MORE
+        # than DROUGHT_MIN_MESSAGES are in-window, so a maxlen one past the
+        # threshold answers it exactly: once an eleventh in-window entry
+        # arrives, dropping the oldest cannot change the answer. Storing a
+        # per-entry parsed flag instead would make the bound lossy - hence
+        # _last_parsed_at as a separate scalar (Dev Notes, AC 4).
+        self._seen: deque[datetime] = deque(maxlen=DROUGHT_MIN_MESSAGES + 1)
+        self._last_parsed_at: datetime | None = None
+        # Once-per-WINDOW latch, not once-per-process. A drought means every
+        # subsequent message also fails, so without a latch the operator gets one
+        # Sentry event per message - 2.4's anti-noise lesson. But the original
+        # boolean re-armed only on a successful parse, which by definition never
+        # comes during a real format drift: a permanently broken parser alarmed
+        # exactly once for the life of the process, and if that single event was
+        # lost (Sentry rate limit, or Sentry not yet initialised - 04.1 owns
+        # init) the operator was back to noticing three quiet days later. Storing
+        # the instant instead re-arms it after a full window: one alarm an hour
+        # is a heartbeat, not noise (02.5 review).
+        self._alarmed_at: datetime | None = None
+        # True count of consecutive unparsed messages, reset by any parse.
+        # messages_seen used to report len(self._seen), which the maxlen pins at
+        # exactly DROUGHT_MIN_MESSAGES + 1 at the only point it is ever read - so
+        # the field was a restatement of a constant and the test asserting it was
+        # a tautology. An int is O(1); 2.4's review objected to an unbounded
+        # STRUCTURE, which this is not.
+        self._unparsed_streak = 0
+        # When the current failing streak began, so the elapsed floor measures
+        # how long the parser has actually been dry rather than how long the
+        # last handful of messages happened to take.
+        self._streak_started_at: datetime | None = None
+
+    def record(self, *, parsed: bool, now: datetime | None = None) -> bool:
+        """Record one message outcome. True only on the firing transition.
+
+        True is returned at most once per DROUGHT_WINDOW_SECONDS while a drought
+        lasts, and the latch resets immediately on a successful parse.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif now.tzinfo is None:
+            # A naive datetime used to reach the comparisons below and raise
+            # TypeError out through on_message. UTC is the only defensible
+            # reading: every timestamp this class generates itself is UTC.
+            now = now.replace(tzinfo=timezone.utc)
+
+        # Clamp to the newest entry already recorded. The eviction below walks
+        # the head only, which is correct exactly while _seen is ordered, and
+        # record() has no way to stop a caller handing it a skewed clock.
+        if self._seen and now < self._seen[-1]:
+            now = self._seen[-1]
+
+        self._seen.append(now)
+
+        # Evict before every decision. The comparison is inclusive, so an entry
+        # exactly DROUGHT_WINDOW_SECONDS old has left the window.
+        cutoff = now - timedelta(seconds=DROUGHT_WINDOW_SECONDS)
+        while self._seen and self._seen[0] <= cutoff:
+            self._seen.popleft()
+
+        if parsed:
+            # No forward-only guard is needed here: the clamp above makes now
+            # non-decreasing across calls, so this can never move backwards.
+            # A guard was written and then removed when its negative control
+            # reddened nothing - it was unreachable, which is worse than absent
+            # because it implies a hazard is being handled twice.
+            self._last_parsed_at = now
+            self._alarmed_at = None
+            self._unparsed_streak = 0
+            self._streak_started_at = None
+            return False
+
+        if self._unparsed_streak == 0:
+            self._streak_started_at = now
+        self._unparsed_streak += 1
+
+        # Re-arm a window after the last alarm, so a permanent drift keeps
+        # reporting once an hour instead of falling silent after one event.
+        if self._alarmed_at is not None and self._alarmed_at > cutoff:
+            return False
+
+        # The condition is no successful parse in the window, not this message
+        # failed: one good parse in the last hour means the format still works
+        # and the rest were ordinary non-spawn chatter.
+        if self._last_parsed_at is not None and self._last_parsed_at > cutoff:
+            return False
+
+        if len(self._seen) <= DROUGHT_MIN_MESSAGES:
+            return False
+
+        # Count alone is not a drought. Eleven messages inside eleven
+        # milliseconds satisfied it and fired an alarm claiming an empty hour,
+        # which then burned the latch and masked a real drift (02.5 review).
+        # Measured from the START of the failing streak, not across the deque:
+        # the deque holds only the last DROUGHT_MIN_MESSAGES + 1 entries, so on a
+        # channel busier than one message a minute its span is permanently under
+        # the floor and the alarm could never fire at all.
+        if (
+            self._streak_started_at is None
+            or (now - self._streak_started_at).total_seconds() < DROUGHT_MIN_ELAPSED_SECONDS
+        ):
+            return False
+
+        self._alarmed_at = now
+        log.warning(
+            "no messages parsed in the drought window; community bot format may have changed",
+            extra={
+                "event_name": "parser_drought",
+                "messages_seen": self._unparsed_streak,
+                "window_seconds": DROUGHT_WINDOW_SECONDS,
+            },
+        )
+        return True
