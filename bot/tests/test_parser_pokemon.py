@@ -245,15 +245,31 @@ def test_underscore_and_hyphen_forms_are_one_species(caplog):
     assert warnings_in(caplog) == []
 
 
-def test_underscore_normalisation_does_not_invent_species(caplog):
-    # The retry only maps underscore to hyphen; it must not reach a key that is
-    # merely similar. An unseeded Galarian form stays unknown rather than
-    # silently resolving to the base species.
+def test_unseeded_form_suffix_falls_through_to_base_species(caplog):
+    # Retro Decision 2 (2026-07-06) reverses 2.1's original stance here: an
+    # unseeded Galarian form no longer stays <unknown>. 02.4 strips the trailing
+    # _galar segment right-to-left, the mr_mime prefix takes the
+    # underscore->hyphen retry to mr-mime (dex 122), and the spawn resolves as
+    # the base species with one visible drift log - species preserved, drift
+    # visible. This is the single 2.1 assertion 02.4 deliberately inverts.
+    caplog.set_level(logging.INFO)
     spawn = parse_message(":mr_mime_galar: :Iv: 100.00", HYPHEN_MAP)
 
     assert spawn is not None
-    assert spawn.dex_number is None
-    assert spawn.pokemon_name == UNKNOWN_POKEMON_NAME
+    assert spawn.dex_number == 122
+    assert spawn.pokemon_name == "mr-mime"
+    assert spawn.form_id is None
+
+    fell_through = [
+        r for r in caplog.records
+        if getattr(r, "event_name", None) == "variant_shortcode_fell_through"
+    ]
+    assert len(fell_through) == 1
+    assert fell_through[0].suffix == "galar"
+    assert fell_through[0].shortcode == "mr_mime_galar"
+    assert fell_through[0].pokemon_name == "mr-mime"
+    # A fall-through is expected drift, not an error: no WARNING is emitted.
+    assert warnings_in(caplog) == []
 
 
 # --- caller-fault guards (review) --------------------------------------

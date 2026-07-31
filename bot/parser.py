@@ -1,8 +1,8 @@
 """Parse community spawn messages into the ParsedSpawn contract.
 
-Story 2.1 owns the contract and species resolution. Every field is declared
-here, but the ones owned by later parser stories (02.2 IV/CP/variant flags,
-02.3 PvP/despawn, 02.4 forms) are left at their defaults on purpose.
+Story 2.1 owns the contract and species resolution; 02.2 (IV/CP/variant flags),
+02.3 (PvP/despawn) and 02.4 (form/costume ids + base fall-through) fill it in.
+The contract is complete at 22 fields - later epics read it, none extend it.
 
 Pure by design: no network, no DB, no file I/O, no discord.py import. Text in,
 value object out. The caller (02.5) walks the embed and supplies the context.
@@ -22,6 +22,14 @@ log = logging.getLogger("bot.parser")
 # loop it can still see a second species after finding the first - which is
 # what makes the ambiguity rejection below possible at all.
 _SHORTCODE_RE = re.compile(r":([a-z0-9_\-]+):")
+
+# Upper bound on the suffix-strip fall-through in _resolve_species (02.4). The
+# loop is quadratic in segment count - each iteration rebuilds an O(n) join -
+# and the bot is single-threaded asyncio, so an absurdly-segmented token would
+# block the event loop. The longest token the catalog could ever match is a
+# two-segment hyphenated slug plus a two-segment suffix (mr_mime_party_hat), so
+# this bound rejects only tokens that could not have resolved anyway.
+_MAX_SHORTCODE_SEGMENTS = 8
 
 # Structured-message probe: a message carrying an IV or CP field is a spawn
 # even when its species is absent from the catalog. Case-insensitive so a
@@ -82,11 +90,13 @@ class ParsedSpawn:
     ever read this. kw_only is load-bearing rather than stylistic - received_at
     is required but declared after defaulted fields, which without kw_only is a
     TypeError at import time. It also makes a transposed-argument bug on a
-    20-field object impossible.
+    22-field object impossible.
     """
 
     pokemon_name: str
     dex_number: Optional[int]
+    form_id: Optional[int] = None       # pokemon_forms.id; None = base form (ADR-005 sentinel)
+    costume_id: Optional[int] = None    # pokemon_costumes.id; v1 has no spawn_log column for it
     iv_pct: Optional[float] = None
     iv_atk: Optional[int] = None
     iv_def: Optional[int] = None
@@ -107,31 +117,92 @@ class ParsedSpawn:
     city: Optional[str] = None
 
 
-def _resolve_species(content: str, pokemon_map: dict[str, int]) -> dict[int, str]:
-    """Map dex number to catalog key for every species named in the message.
-
-    Insertion order is first-appearance order. Keying by dex number rather than
-    by token is what collapses a repeated shortcode - or two tokens sharing a
-    dex - into a single species instead of a false ambiguity.
+def _match_catalog_key(candidate: str, pokemon_map: dict[str, int]) -> tuple[Optional[int], Optional[str]]:
+    """Look one candidate token up: exact key first, then the underscore->hyphen
+    retry. Returns (dex_number, catalog_key) or (None, None).
 
     A Discord custom emoji name cannot contain a hyphen, but pokemon.name_lower
     is the raw PokeAPI slug and roughly a hundred of them are hyphenated:
     mr-mime, ho-oh, porygon-z, tapu-koko, type-null, every Paradox form. So a
-    token that misses is retried with underscores mapped to hyphens. The value
-    stored is the catalog key rather than the raw token, which keeps
-    pokemon_name a valid name_lower whichever form the message carried.
+    token that misses is retried with underscores mapped to hyphens. No
+    stripping happens here - the caller owns the suffix-strip fall-through, and
+    every stripped prefix must get its own hyphen retry (Dev Notes 5).
+    """
+    dex_number = pokemon_map.get(candidate)
+    if dex_number is not None:
+        return dex_number, candidate
+    if "_" in candidate:
+        hyphenated = candidate.replace("_", "-")
+        dex_number = pokemon_map.get(hyphenated)
+        if dex_number is not None:
+            return dex_number, hyphenated
+    return None, None
+
+
+def _resolve_species(
+    content: str, pokemon_map: dict[str, int]
+) -> tuple[dict[int, str], list[dict]]:
+    """Map dex number to catalog key for every species named in the message.
+
+    Insertion order is first-appearance order. Keying by dex number rather than
+    by token is what collapses a repeated shortcode - or two tokens sharing a
+    dex - into a single species instead of a false ambiguity. The value stored
+    is the catalog key rather than the raw token, keeping pokemon_name a valid
+    name_lower whichever form the message carried.
+
+    Resolution is three steps of strictly increasing permissiveness, in order
+    (02.4, retro Decision 2). A token that resolves at an earlier step never
+    reaches a later one, so no base or hyphenated species changes behaviour:
+      1. exact key lookup in pokemon_map;
+      2. the underscore->hyphen retry (steps 1 and 2 both via _match_catalog_key);
+      3. if both miss, strip trailing _-segments one at a time, right to left,
+         retrying the full lookup on each shorter prefix until one resolves or
+         only the first segment is left. raichu_alolan -> raichu; mr_mime_galar
+         -> mr_mime -> mr-mime; tauros_paldea_aqua -> tauros. Stripping is
+         right-to-left only, so a prefix-qualified token (mega_gengar -> mega)
+         does NOT fall through - it stays unresolved (mega/gender out of scope).
+
+    Returns the resolved dict plus the fall-through records that reached a
+    species via step 3, each {dex_number, shortcode, pokemon_name, suffix}, so
+    parse_message can emit the drift log on the resolved branch alone (it, not
+    this pure helper, holds discord_message_url). Records are deduped by
+    (dex_number, shortcode), mirroring the dex-keyed collapse of resolved: a
+    repeated shortcode is one species, so it is also one drift line. Two
+    DIFFERENT suffixes over one species stay two records - they are two distinct
+    drift signals (review 2026-07-31).
     """
     resolved: dict[int, str] = {}
+    fell_through: list[dict] = []
+    seen_fell_through: set[tuple[int, str]] = set()
     for token in _SHORTCODE_RE.findall(content.lower()):
-        key = token
-        dex_number = pokemon_map.get(key)
+        dex_number, key = _match_catalog_key(token, pokemon_map)
         if dex_number is None and "_" in token:
-            key = token.replace("_", "-")
-            dex_number = pokemon_map.get(key)
+            segments = token.split("_")
+            # Cap the strip loop: it rebuilds an O(n) join per iteration, so an
+            # absurdly-segmented token is quadratic on the single-threaded
+            # asyncio event loop. The longest real token is a 2-segment
+            # hyphenated slug plus a 2-segment suffix (mr_mime_party_hat), so
+            # this bound cannot reject anything the catalog could match
+            # (review 2026-07-31).
+            if len(segments) <= _MAX_SHORTCODE_SEGMENTS:
+                for cut in range(len(segments) - 1, 0, -1):
+                    dex_number, key = _match_catalog_key("_".join(segments[:cut]), pokemon_map)
+                    if dex_number is not None:
+                        if (dex_number, token) not in seen_fell_through:
+                            seen_fell_through.add((dex_number, token))
+                            fell_through.append(
+                                {
+                                    "dex_number": dex_number,
+                                    "shortcode": token,
+                                    "pokemon_name": key,
+                                    "suffix": "_".join(segments[cut:]),
+                                }
+                            )
+                        break
         if dex_number is None:
             continue
         resolved.setdefault(dex_number, key)
-    return resolved
+    return resolved, fell_through
 
 
 def _safe_float(raw: str) -> float | None:
@@ -215,6 +286,47 @@ def _extract_pvp(content: str) -> dict:
     }
 
 
+def _extract_variant_ids(content: str, form_map: dict[str, int], costume_map: dict[str, int]) -> dict:
+    """Resolve form_id and costume_id off a resolved-species message body (02.4).
+
+    Two independent first-hit passes over the same _SHORTCODE_RE tokens: the
+    first token present in form_map is form_id, the first present in costume_map
+    is costume_id. Independence is the 2.2 house rule - a miss on one leaves the
+    other untouched (no elif, no early return), so both, one, or neither can
+    resolve on a single body.
+
+    Lookup is exact-token only: the map is authoritative or absent. No hyphen
+    retry, no stripping, no fuzzy match, no mutation of the passed maps. An empty
+    map (the normal v1 state - no emoji_shortcode column exists, retro
+    Decision 2) simply yields None for that id.
+
+    Returns the two ids AND the tokens they came from:
+    {form_id, form_shortcode, costume_id, costume_shortcode}. The callers need
+    the token for the costume log and for the drift-log suppression, and
+    re-deriving it there by a different predicate is how the two scans drift
+    apart - selecting by membership (token in costume_map) rather than by value
+    picks the wrong token the moment a map carries a None value (review
+    2026-07-31). Resolve it once, here, where the id was chosen.
+    """
+    form_id = costume_id = None
+    form_shortcode = costume_shortcode = None
+    for token in _SHORTCODE_RE.findall(content.lower()):
+        if form_id is None:
+            form_id = form_map.get(token)
+            if form_id is not None:
+                form_shortcode = token
+        if costume_id is None:
+            costume_id = costume_map.get(token)
+            if costume_id is not None:
+                costume_shortcode = token
+    return {
+        "form_id": form_id,
+        "form_shortcode": form_shortcode,
+        "costume_id": costume_id,
+        "costume_shortcode": costume_shortcode,
+    }
+
+
 def _compute_despawn_time(content: str, received_at: datetime) -> Optional[datetime]:
     """Compute a timezone-aware despawn instant off the Despawns line.
 
@@ -271,6 +383,8 @@ def parse_message(
     content: str,
     pokemon_map: dict[str, int],
     *,
+    form_map: dict[str, int] | None = None,
+    costume_map: dict[str, int] | None = None,
     received_at: datetime | None = None,
     discord_channel: str | None = None,
     discord_message_url: str | None = None,
@@ -288,6 +402,25 @@ def parse_message(
     but stays injectable, which is what lets later parser stories pin it. The
     context arguments are pass-through: city here is advisory display text, and
     is never the authoritative city - that is the channel map (ADR-005).
+
+    form_map / costume_map are optional {shortcode_token: id} dicts (02.4). Both
+    default to None, normalised to {} internally, and an empty map is the normal
+    v1 state, not a fault: it must never trip the pokemon_map-only empty-catalog
+    guard. Epic 4's db.py builds them with exactly this source query and key
+    convention, so no env config and no second convention can appear later:
+
+        form_map:    SELECT p.name_lower, f.form_name, f.id
+                       FROM pokemon_forms f JOIN pokemon p ON p.dex_number = f.dex_number
+                     key = f"{name_lower.replace('-', '_')}_{form_name}"  ->  f.id
+        costume_map: SELECT p.name_lower, c.costume_name, c.id
+                       FROM pokemon_costumes c JOIN pokemon p ON p.dex_number = c.dex_number
+                      WHERE c.active
+                     key = f"{name_lower.replace('-', '_')}_{costume_name}"  ->  c.id
+
+    v1 passes neither map (no emoji_shortcode column exists - retro Decision 2),
+    so form spawns resolve to the base species via suffix-strip fall-through and
+    the composed key above is a convention to be validated against real messages
+    before a v2 seed relies on it, not observed fact.
     """
     if not content or not pokemon_map:
         # No text to read, or a catalog that never loaded. 02.5 walks the embed,
@@ -299,6 +432,9 @@ def parse_message(
         # by the hourly no-parse alarm in ADR-012, not by a warn per message.
         return None
 
+    form_map = form_map or {}
+    costume_map = costume_map or {}
+
     if received_at is None:
         received_at = datetime.now(timezone.utc)
 
@@ -308,7 +444,7 @@ def parse_message(
     # (both 2.1 and 2.2 explicitly reserved unicodedata for this story).
     content = unicodedata.normalize("NFKC", content)
 
-    resolved = _resolve_species(content, pokemon_map)
+    resolved, fell_through = _resolve_species(content, pokemon_map)
 
     if len(resolved) > 1:
         # Never guess. A wrong species in spawn_log means a notification for
@@ -347,13 +483,65 @@ def parse_message(
         )
 
     dex_number, pokemon_name = next(iter(resolved.items()))
-    # Extraction runs on the resolved-species return alone. The <unknown> return
-    # above and both None returns keep every 02.2 and 02.3 field at its default:
-    # an unidentifiable species has no consumer for IV/PvP/despawn, and
+    # Extraction and both 02.4 info events run on the resolved-species return
+    # alone. The <unknown> return above and both None returns keep every 02.2,
+    # 02.3 and 02.4 field at its default and emit no info: an unidentifiable
+    # species has no consumer for IV/PvP/despawn/form/costume, and
     # spawn_log.dex_number is NOT NULL so it cannot even persist (Dev Notes 2).
+    variants = _extract_variant_ids(content, form_map, costume_map)
+    variant_ids = {"form_id": variants["form_id"], "costume_id": variants["costume_id"]}
+
+    # Drift signal: a form/costume suffix that resolved only by stripping to this
+    # base species. Fired on strip SUCCESS for the returned species alone, never
+    # on a strip attempt (every real body carries :cloudy_boosted:, which strips
+    # to a non-species and stays silent) and never on the None/<unknown> returns.
+    #
+    # A token the maps resolved is CATALOGUED, not drift, so it is suppressed
+    # (review 2026-07-31). pokemon_map holds base species only, so a form token
+    # can never resolve at step 1 and always strips - without this, every form
+    # spawn would log a drift line the moment Epic 4 supplies the maps, which is
+    # the same noise failure fixture (h) exists to prevent. Tested by VALUE, not
+    # membership, to stay consistent with _extract_variant_ids.
+    for record in fell_through:
+        if record["dex_number"] != dex_number:
+            continue
+        shortcode = record["shortcode"]
+        if form_map.get(shortcode) is not None or costume_map.get(shortcode) is not None:
+            continue
+        log.info(
+            "form or costume shortcode fell through to the base species",
+            extra={
+                "event_name": "variant_shortcode_fell_through",
+                "shortcode": record["shortcode"],
+                "pokemon_name": record["pokemon_name"],
+                "suffix": record["suffix"],
+                "discord_message_url": discord_message_url,
+            },
+        )
+
+    # Costume sighting: costume identity has no v1 consumer (spawn_log has no
+    # costume_id column, PARSE-13), so the info log is the operator's only
+    # record it was seen. The parser only ever sees the shortcode token and the
+    # id, so it logs those; the epic asks for costume_name, resolved downstream
+    # from pokemon_costumes (Completion Notes). The token comes back from
+    # _extract_variant_ids rather than being re-scanned here, so the id and the
+    # shortcode can never name different costumes (review 2026-07-31).
+    if variants["costume_id"] is not None:
+        log.info(
+            "costumed spawn seen; costume identity is not persisted in v1",
+            extra={
+                "event_name": "costume_spawn_seen",
+                "costume_id": variants["costume_id"],
+                "costume_shortcode": variants["costume_shortcode"],
+                "pokemon_name": pokemon_name,
+                "discord_message_url": discord_message_url,
+            },
+        )
+
     return ParsedSpawn(
         pokemon_name=pokemon_name,
         dex_number=dex_number,
+        **variant_ids,
         **_extract_stats(content),
         **_extract_pvp(content),
         despawn_time=_compute_despawn_time(content, received_at),
